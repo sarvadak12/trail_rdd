@@ -20,7 +20,16 @@ export const SERVER_KEY = "roadwatch_server";
 function savedServer() {
   try { return (window.localStorage.getItem(SERVER_KEY) || "").trim(); } catch { return ""; }
 }
-export const DEFAULT_API_BASE = String(import.meta.env.VITE_API_BASE_URL ?? "").trim() || "http://127.0.0.1:8000";
+// No URL set: use the same computer that served this page, port 8000. On the laptop that is
+// localhost; on a phone opening http://<laptop-ip>:5173 it is the laptop's Wi-Fi address.
+function sameHostBackend() {
+  try {
+    const { protocol, hostname } = window.location;
+    if (hostname && /^https?:$/.test(protocol)) return `${protocol}//${hostname}:8000`;
+  } catch { /* not in a browser */ }
+  return "http://127.0.0.1:8000";
+}
+export const DEFAULT_API_BASE = String(import.meta.env.VITE_API_BASE_URL ?? "").trim() || sameHostBackend();
 const RAW_BASE = savedServer() || DEFAULT_API_BASE;
 export const API_BASE_URL = RAW_BASE.replace(/\/+$/, "");
 export const API_CONFIGURED = Boolean(API_BASE_URL);

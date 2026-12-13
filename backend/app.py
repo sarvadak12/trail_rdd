@@ -485,5 +485,15 @@ async def predict(image: UploadFile = File(...)):
 
 if __name__ == "__main__":
     import uvicorn
-    print("\n  RoadWatch backend:  http://localhost:8000      (API test page: http://localhost:8000/docs)\n")
-    uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)
+    import socket
+    host = os.getenv("ROADWATCH_HOST", "0.0.0.0")   # 0.0.0.0 = phones on the same Wi-Fi can connect
+    lan_ip = "your-laptop-ip"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("8.8.8.8", 80))
+        lan_ip = s.getsockname()[0]; s.close()
+    except OSError:
+        pass
+    print("\n  RoadWatch backend:  http://localhost:8000      (API test page: http://localhost:8000/docs)")
+    if host == "0.0.0.0":
+        print(f"  On your phone (same Wi-Fi), open the website at:  http://{lan_ip}:5173\n")
+    uvicorn.run(app, host=host, port=8000, reload=False)
