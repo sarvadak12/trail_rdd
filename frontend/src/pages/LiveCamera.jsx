@@ -56,6 +56,9 @@ export default function LiveCamera() {
   const busyRef = useRef(false);
 
   const [cameraError, setCameraError] = useState(null);
+  const [cameras, setCameras] = useState([]);       // video inputs, for the camera picker
+  const [deviceId, setDeviceId] = useState("");      // "" = let the browser choose
+  const [cameraLabel, setCameraLabel] = useState("");
   const [ready, setReady] = useState(false);
   const [live, setLive] = useState(false);
   const [lastResult, setLastResult] = useState(null);
@@ -65,48 +68,85 @@ export default function LiveCamera() {
   const [error, setError] = useState(null);
 
   // ---- Camera ----
+  // Laptops often list an infrared "Windows Hello" camera next to the normal webcam. It opens
+  // without error but shows only black, so the page skips IR cameras and lets the user pick another.
   useEffect(() => {
     let cancelled = false;
+    let watchdog = null;
     async function start() {
       if (!window.isSecureContext) {
         setCameraError("The camera needs a secure (https://) page.");
         return;
       }
       if (!navigator.mediaDevices?.getUserMedia) {
-        setCameraError("This browser cannot open the camera. Use Upload instead.");
+        setCameraError("This browser cannot open the camera. Use Upload a photo instead.");
         return;
       }
+      setReady(false);
+      setCameraError(null);
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          // Back camera on phones; no fixed resolution, because some laptop webcams stall on 1080p.
-          video: { facingMode: { ideal: "environment" } },
+          // Chosen camera if any; otherwise the back camera on phones. No fixed resolution,
+          // because some laptop webcams stall on 1080p.
+          video: deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: "environment" } },
           audio: false,
         });
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
+        const track = stream.getVideoTracks()[0];
+        const label = track?.label || "";
+
+        // Labels are only readable after permission, so list the cameras now.
+        const all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        setCameras(all);
+        const isIR = (text) => /\bIR\b|infrared/i.test(text || "");
+        if (!deviceId && isIR(label)) {
+          const normal = all.find((d) => !isIR(d.label));
+          if (normal) {
+            stream.getTracks().forEach((t) => t.stop());
+            setDeviceId(normal.deviceId); // the effect runs again with the normal webcam
+            return;
+          }
+        }
+
         streamRef.current = stream;
+        setCameraLabel(label);
         const video = videoRef.current;
+        video.muted = true;
         video.srcObject = stream;
         await video.play();
+        if (cancelled) return;
         setReady(true);
-        // A camera that is busy in another app often opens but sends no picture.
-        setTimeout(() => {
-          if (!cancelled && videoRef.current && !videoRef.current.videoWidth) {
+
+        // Check that frames are really arriving: currentTime must move.
+        const t0 = video.currentTime;
+        watchdog = setTimeout(() => {
+          const v = videoRef.current;
+          if (cancelled || !v) return;
+          if (!v.videoWidth || v.currentTime === t0 || track?.muted) {
             setCameraError(
-              "The camera opened but is not sending a picture. Close other apps that use the camera (Teams, Zoom, the Camera app) and reload this page."
+              `No picture is coming from "${label || "this camera"}". ` +
+                (all.length > 1
+                  ? "Choose another camera from the list above."
+                  : "Close other apps that use the camera (Teams, Zoom, the Camera app), check the laptop's camera switch, and reload.")
             );
           }
-        }, 5000);
+        }, 4000);
       } catch (e) {
+        if (cancelled) return;
         setCameraError(
           e?.name === "NotAllowedError"
             ? "Camera permission was denied. Allow it in the browser settings."
             : e?.name === "NotReadableError"
               ? "The camera is being used by another app. Close it and reload this page."
-              : e?.name === "NotFoundError"
-                ? "No camera was found on this device. Use Upload a photo instead."
+              : e?.name === "NotFoundError" || e?.name === "OverconstrainedError"
+                ? "That camera was not found. Choose another camera or use Upload a photo."
                 : "The camera could not be opened."
         );
       }
@@ -114,9 +154,11 @@ export default function LiveCamera() {
     start();
     return () => {
       cancelled = true;
+      clearTimeout(watchdog);
       streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
     };
-  }, []);
+  }, [deviceId]);
 
   // ---- GPS (kept up to date while the page is open) ----
   useEffect(() => {
@@ -258,11 +300,33 @@ export default function LiveCamera() {
       />
 
       <div className="mt-10 rw-card rounded-[28px] p-5 text-card-foreground sm:p-6">
-        {cameraError ? (
-          <div className="rounded-[22px] border border-destructive/30 bg-destructive/10 p-5 text-sm text-destructive">
+        {cameras.length > 1 && (
+          <label className="mb-4 flex flex-wrap items-center gap-3 text-sm">
+            <span className="font-semibold">Camera</span>
+            <select
+              value={deviceId}
+              onChange={(e) => {
+                setLive(false);
+                setDeviceId(e.target.value);
+              }}
+              className="rounded-full border border-primary/30 bg-transparent px-4 py-2"
+            >
+              <option value="">Automatic</option>
+              {cameras.map((c, i) => (
+                <option key={c.deviceId || i} value={c.deviceId}>
+                  {c.label || `Camera ${i + 1}`}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {cameraError && (
+          <div className="mb-4 rounded-[22px] border border-destructive/30 bg-destructive/10 p-5 text-sm text-destructive">
             {cameraError}
           </div>
-        ) : (
+        )}
+        {/* The video stays mounted so a newly chosen camera can attach to it. */}
+        {(
           <div className={`relative overflow-hidden rounded-[22px] bg-[#1d2622] ${ready ? "" : "min-h-[260px]"}`}>
             <video ref={videoRef} playsInline muted className="block h-auto w-full" />
             <canvas ref={overlayRef} className="pointer-events-none absolute inset-0 h-full w-full" />
@@ -279,7 +343,13 @@ export default function LiveCamera() {
           </div>
         )}
 
-        <p className="mt-4 text-sm text-muted-foreground">
+        {cameraLabel && ready && (
+          <p className="mt-4 text-sm text-muted-foreground">
+            Camera: {cameraLabel}
+            {videoRef.current?.videoWidth ? ` (${videoRef.current.videoWidth}×${videoRef.current.videoHeight})` : ""}
+          </p>
+        )}
+        <p className="mt-1 text-sm text-muted-foreground">
           {position
             ? `GPS: ${position.lat.toFixed(5)}, ${position.lng.toFixed(5)} (±${Math.round(position.accuracy ?? 0)} m)`
             : gpsError || "Getting GPS location…"}
