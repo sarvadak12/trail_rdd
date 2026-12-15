@@ -33,6 +33,7 @@ export const NAV_LINKS = [
 
 export const APP_LINKS = [
   { label: "Analyze a road", to: "/upload" },
+  { label: "Live camera", to: "/camera" },
   { label: "Road map", to: "/map" },
   { label: "Road history", to: "/public/road-history" },
   { label: "Deterioration tracking", to: "/deterioration-tracking" },
