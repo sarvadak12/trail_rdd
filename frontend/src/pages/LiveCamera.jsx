@@ -11,6 +11,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { Camera, Loader2, ScanLine, Square } from "lucide-react";
+import PageShell from "@/components/roadwatch/PageShell";
+import PageIntro from "@/components/roadwatch/PageIntro";
+import AnalyzeModeTabs from "@/components/roadwatch/AnalyzeModeTabs";
 import { analyzeRoadImage } from "@/services/api";
 import { setAnalysisSession } from "@/lib/analysisSession";
 import { lookupArea, validateCoords } from "@/lib/geo";
@@ -74,7 +78,8 @@ export default function LiveCamera() {
       }
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          // Back camera on phones; no fixed resolution, because some laptop webcams stall on 1080p.
+          video: { facingMode: { ideal: "environment" } },
           audio: false,
         });
         if (cancelled) {
@@ -86,11 +91,23 @@ export default function LiveCamera() {
         video.srcObject = stream;
         await video.play();
         setReady(true);
+        // A camera that is busy in another app often opens but sends no picture.
+        setTimeout(() => {
+          if (!cancelled && videoRef.current && !videoRef.current.videoWidth) {
+            setCameraError(
+              "The camera opened but is not sending a picture. Close other apps that use the camera (Teams, Zoom, the Camera app) and reload this page."
+            );
+          }
+        }, 5000);
       } catch (e) {
         setCameraError(
           e?.name === "NotAllowedError"
             ? "Camera permission was denied. Allow it in the browser settings."
-            : "The camera could not be opened."
+            : e?.name === "NotReadableError"
+              ? "The camera is being used by another app. Close it and reload this page."
+              : e?.name === "NotFoundError"
+                ? "No camera was found on this device. Use Upload a photo instead."
+                : "The camera could not be opened."
         );
       }
     }
@@ -232,52 +249,65 @@ export default function LiveCamera() {
   }, [ready, capturing, position, navigate]);
 
   return (
-    <div className="mx-auto max-w-3xl p-4">
-      <h1 className="mb-1 text-2xl font-bold">Live camera</h1>
-      <p className="mb-4 text-sm text-gray-600">
-        Point the back camera at the road surface. Do not use this while driving.
-      </p>
+    <PageShell>
+      <PageIntro
+        label="Road inspection"
+        title="Inspect a road live."
+        description="Point the back camera at the road surface. Live scan marks damage on the video; Capture and analyse saves one photo with its RCI. Do not use this while driving."
+        actions={<AnalyzeModeTabs />}
+      />
 
-      {cameraError ? (
-        <div className="rounded border border-red-300 bg-red-50 p-4 text-red-700">{cameraError}</div>
-      ) : (
-        <div className="relative overflow-hidden rounded-lg bg-black">
-          <video ref={videoRef} playsInline muted className="block h-auto w-full" />
-          <canvas ref={overlayRef} className="pointer-events-none absolute inset-0 h-full w-full" />
-          {live && lastResult && (
-            <div className="absolute left-2 top-2 rounded bg-black/70 px-2 py-1 text-sm text-white">
-              RCI {lastResult.qualityScore ?? "–"} · {lastResult.detections?.length ?? 0} detections
-            </div>
-          )}
+      <div className="mt-10 rw-card rounded-[28px] p-5 text-card-foreground sm:p-6">
+        {cameraError ? (
+          <div className="rounded-[22px] border border-destructive/30 bg-destructive/10 p-5 text-sm text-destructive">
+            {cameraError}
+          </div>
+        ) : (
+          <div className={`relative overflow-hidden rounded-[22px] bg-[#1d2622] ${ready ? "" : "min-h-[260px]"}`}>
+            <video ref={videoRef} playsInline muted className="block h-auto w-full" />
+            <canvas ref={overlayRef} className="pointer-events-none absolute inset-0 h-full w-full" />
+            {!ready && (
+              <div className="absolute inset-0 flex items-center justify-center text-sm text-white/80">
+                <Loader2 className="mr-2 h-5 w-5 animate-spin" aria-hidden="true" /> Opening camera…
+              </div>
+            )}
+            {live && lastResult && (
+              <div className="absolute left-3 top-3 rounded-full bg-black/70 px-3 py-1 text-sm text-white">
+                RCI {lastResult.qualityScore ?? "–"} · {lastResult.detections?.length ?? 0} detections
+              </div>
+            )}
+          </div>
+        )}
+
+        <p className="mt-4 text-sm text-muted-foreground">
+          {position
+            ? `GPS: ${position.lat.toFixed(5)}, ${position.lng.toFixed(5)} (±${Math.round(position.accuracy ?? 0)} m)`
+            : gpsError || "Getting GPS location…"}
+        </p>
+
+        {error && <p className="mt-2 text-sm text-destructive">{error}</p>}
+
+        <div className="mt-5 flex flex-wrap gap-3">
+          <button
+            type="button"
+            onClick={() => setLive((v) => !v)}
+            disabled={!ready || capturing || Boolean(cameraError)}
+            className="inline-flex items-center justify-center gap-2 rounded-full border border-primary/30 px-6 py-3 text-sm font-semibold text-primary transition hover:bg-primary/10 disabled:opacity-50"
+          >
+            {live ? <Square className="h-4 w-4" aria-hidden="true" /> : <ScanLine className="h-4 w-4" aria-hidden="true" />}
+            {live ? "Stop live scan" : "Start live scan"}
+          </button>
+          <button
+            type="button"
+            onClick={capture}
+            disabled={!ready || capturing || Boolean(cameraError)}
+            className="inline-flex items-center justify-center gap-2 rounded-full bg-primary px-6 py-3 text-sm font-semibold text-primary-foreground transition hover:scale-[1.02] disabled:opacity-50"
+          >
+            {capturing ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Camera className="h-4 w-4" aria-hidden="true" />}
+            {capturing ? "Analysing…" : "Capture and analyse"}
+          </button>
         </div>
-      )}
-
-      <div className="mt-3 text-sm text-gray-700">
-        {position
-          ? `GPS: ${position.lat.toFixed(5)}, ${position.lng.toFixed(5)} (±${Math.round(position.accuracy ?? 0)} m)`
-          : gpsError || "Getting GPS location…"}
       </div>
-
-      {error && <div className="mt-2 text-sm text-red-600">{error}</div>}
-
-      <div className="mt-4 flex flex-wrap gap-3">
-        <button
-          type="button"
-          onClick={() => setLive((v) => !v)}
-          disabled={!ready || capturing}
-          className="rounded border px-4 py-2 disabled:opacity-50"
-        >
-          {live ? "Stop live scan" : "Start live scan"}
-        </button>
-        <button
-          type="button"
-          onClick={capture}
-          disabled={!ready || capturing}
-          className="rounded bg-blue-600 px-4 py-2 text-white disabled:opacity-50"
-        >
-          {capturing ? "Analysing…" : "Capture and analyse"}
-        </button>
-      </div>
-    </div>
+    </PageShell>
   );
 }
