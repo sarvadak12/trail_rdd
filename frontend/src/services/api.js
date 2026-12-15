@@ -298,10 +298,40 @@ export function normalizeAnalysis(payload) {
 
 /* ────────────────────── Python backend: YOLO analysis ──────────────────── */
 
+// Phone photos are often 4000 px wide and 5-12 MB. For analysis they are sent at most
+// ANALYSIS_MAX_SIDE px wide: uploads are several times smaller and faster on mobile data, and the
+// server decodes them faster, which matters when many people analyse at once. The model itself
+// works at 640 px (plus close-up crops), so 2560 px keeps thin cracks visible.
+// The original file is still used for the saved report.
+const ANALYSIS_MAX_SIDE = 2560;
+const SHRINK_ABOVE_BYTES = 1.5 * 1024 * 1024;
+
+async function shrinkForAnalysis(file) {
+  try {
+    if (!file?.type?.startsWith("image/") || file.size < SHRINK_ABOVE_BYTES) return file;
+    if (typeof createImageBitmap !== "function" || typeof document === "undefined") return file;
+    // imageOrientation applies the photo's EXIF rotation, so the pixels come out upright.
+    const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+    const scale = Math.min(1, ANALYSIS_MAX_SIDE / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close?.();
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+    if (!blob || blob.size >= file.size) return file;
+    const name = (file.name || "road-image").replace(/\.[^.]+$/, "") + ".jpg";
+    return new File([blob], name, { type: "image/jpeg" });
+  } catch {
+    return file; // any problem: send the original
+  }
+}
+
 export async function analyzeRoadImage(file, options = {}) {
   if (!file) throw new ApiError("Choose a road image first.", { kind: "input" });
+  const upload = options.original ? file : await shrinkForAnalysis(file);
   const form = new FormData();
-  form.append("image", file, file.name || "road-image.jpg");
+  form.append("image", upload, upload.name || "road-image.jpg");
   if (options.location) form.append("location", options.location);
   const payload = await backendRequest("/predict", { formData: form, signal: options.signal });
   return normalizeAnalysis(payload);

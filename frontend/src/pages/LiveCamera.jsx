@@ -211,14 +211,24 @@ export default function LiveCamera() {
   useEffect(() => {
     if (!live || !ready) return undefined;
     const controller = new AbortController();
+    let pauseUntil = 0; // when the server says it is busy, wait before sending the next frame
     const timer = setInterval(async () => {
-      if (busyRef.current) return;
+      if (busyRef.current || Date.now() < pauseUntil) return;
       busyRef.current = true;
       try {
         const frame = await grabFrame(videoRef.current, LIVE_MAX_SIDE);
-        if (frame) setLastResult(await analyzeRoadImage(frame, { signal: controller.signal }));
+        if (frame) {
+          setLastResult(await analyzeRoadImage(frame, { signal: controller.signal, original: true }));
+          setError(null);
+        }
       } catch (e) {
-        if (e?.name !== "AbortError") setError(e?.message || "Live analysis failed.");
+        if (e?.name === "AbortError") return;
+        if (e?.status === 503 || e?.status === 429) {
+          pauseUntil = Date.now() + 10000;
+          setError("Many people are using RoadWatch right now. Live scan will continue in a few seconds.");
+        } else {
+          setError(e?.message || "Live analysis failed.");
+        }
       } finally {
         busyRef.current = false;
       }

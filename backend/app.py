@@ -25,11 +25,12 @@ Frontend env: VITE_API_BASE_URL=http://localhost:8000
 import envfile
 ENV_LOADED = envfile.load()   # backend/.env -> environment (real env vars win). Must run before db/api import.
 
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from ultralytics import YOLO
 from PIL import Image, ImageOps
-import asyncio, io, logging, os
+import asyncio, io, logging, os, time
+from collections import defaultdict, deque
 from starlette.concurrency import run_in_threadpool
 
 from scoring import assess, canonical, detection_severity, SCORING_VERSION
@@ -318,10 +319,34 @@ INFER_QUEUE_TIMEOUT = float(os.getenv("ROADWATCH_INFER_QUEUE_TIMEOUT", "60"))   
 MAX_UPLOAD_MB = float(os.getenv("ROADWATCH_MAX_UPLOAD_MB", "15"))
 _infer_slots = asyncio.Semaphore(INFER_CONCURRENCY)
 
+# Fair use: each address may ask for this many analyses per minute (per server process), so one
+# client looping requests cannot fill the queue for everyone. 0 switches the limit off.
+PREDICT_PER_MINUTE = int(os.getenv("ROADWATCH_PREDICT_PER_MINUTE", "30"))
+_recent_predicts = defaultdict(deque)
+
+
+def _rate_limited(client: str) -> bool:
+    if PREDICT_PER_MINUTE <= 0:
+        return False
+    now = time.monotonic()
+    times = _recent_predicts[client]
+    while times and now - times[0] > 60:
+        times.popleft()
+    if len(times) >= PREDICT_PER_MINUTE:
+        return True
+    times.append(now)
+    if len(_recent_predicts) > 10000:   # forget idle clients so memory stays small
+        for key in [k for k, v in _recent_predicts.items() if not v or now - v[-1] > 60]:
+            _recent_predicts.pop(key, None)
+    return False
+
 
 @app.post("/predict")
-async def predict(image: UploadFile = File(...)):
+async def predict(request: Request, image: UploadFile = File(...)):
     log.info("Received image: %s  size=%s", image.filename, image.size)
+    client = request.client.host if request.client else "unknown"
+    if _rate_limited(client):
+        raise HTTPException(status_code=429, detail="Too many analyses from this device. Please wait a minute and try again.")
     raw = await image.read()
     if len(raw) > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(status_code=413, detail=f"Image is larger than {MAX_UPLOAD_MB:g} MB.")
