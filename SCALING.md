@@ -25,7 +25,7 @@ So the design question is: how do we keep photo analysis from slowing everything
 4. **Shared database that tolerates parallel use.** SQLite runs in WAL mode with a 30 s busy timeout:
    readers never wait for writers, and processes queue for writes instead of failing.
 5. **Fair use.** One address can request at most `ROADWATCH_PREDICT_PER_MINUTE` analyses per minute
-   (default 30), so a single runaway client cannot fill the queue (HTTP 429).
+   (default 90; live scan alone uses about 30), so a single runaway client cannot fill the queue (HTTP 429).
 6. **Smaller uploads.** The browser shrinks photos to at most 2560 px before analysis (a 6 MB phone
    photo becomes about 1 MB). Uploads are faster on mobile data and the server decodes them faster.
    The original photo is still stored with the saved report.

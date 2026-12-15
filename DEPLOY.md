@@ -116,7 +116,7 @@ Every push to the main branch redeploys the frontend automatically.
 | `ROADWATCH_INFER_CONCURRENCY` | 1 | Keep at 1 on small CPUs; raise only with more cores. |
 | `ROADWATCH_INFER_QUEUE_TIMEOUT` | 60 | Seconds a photo may wait before "server busy". |
 | `ROADWATCH_MAX_UPLOAD_MB` | 15 | Largest photo accepted. |
-| `ROADWATCH_PREDICT_PER_MINUTE` | 30 | Analyses one address may request per minute. 0 = no limit. |
+| `ROADWATCH_PREDICT_PER_MINUTE` | 90 | Analyses one address may request per minute. 0 = no limit. |
 
 Rough capacity on 2 ARM cores: one photo takes 1 to 3 s, so about 40 to 100 analyses per minute. Browsing the
 map, reports and history is light and not affected by the queue.

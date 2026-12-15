@@ -321,7 +321,7 @@ _infer_slots = asyncio.Semaphore(INFER_CONCURRENCY)
 
 # Fair use: each address may ask for this many analyses per minute (per server process), so one
 # client looping requests cannot fill the queue for everyone. 0 switches the limit off.
-PREDICT_PER_MINUTE = int(os.getenv("ROADWATCH_PREDICT_PER_MINUTE", "30"))
+PREDICT_PER_MINUTE = int(os.getenv("ROADWATCH_PREDICT_PER_MINUTE", "90"))
 _recent_predicts = defaultdict(deque)
 
 
