@@ -1,0 +1,13 @@
+# Caddy gets and renews a free HTTPS certificate for $DOMAIN automatically (Let's Encrypt).
+{$DOMAIN} {
+	encode gzip
+	request_body {
+		max_size 20MB
+	}
+	reverse_proxy backend:8000 {
+		# Photo analysis can take a while when several people upload at once.
+		transport http {
+			read_timeout 120s
+		}
+	}
+}

@@ -44,3 +44,6 @@ backend/roadwatch.db-*
 backend/uploads/
 backend/.roadwatch_secret
 backend/dev_outbox/
+
+# Server settings
+deploy/.env

@@ -242,9 +242,13 @@ def new_id() -> str:
 def connect():
     """One connection per operation; writes are serialised by a lock."""
     with _lock:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        # WAL lets readers work while a write is in progress (several server processes share the file);
+        # busy_timeout makes a second process wait for a write lock instead of failing.
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 30000")
         try:
             yield conn
             conn.commit()

@@ -29,7 +29,8 @@ from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from ultralytics import YOLO
 from PIL import Image, ImageOps
-import io, logging, os
+import asyncio, io, logging, os
+from starlette.concurrency import run_in_threadpool
 
 from scoring import assess, canonical, detection_severity, SCORING_VERSION
 from segmentation import attach, box_from_polygon, polygon_area, simplify
@@ -112,9 +113,12 @@ IMGSZ = int(os.getenv("ROADWATCH_IMGSZ", "640"))
 AUGMENT = os.getenv("ROADWATCH_AUGMENT", "0").strip().lower() in {"1", "true", "yes"}
 
 app = FastAPI(title="RoadWatch Inference API")
+# Comma-separated list of website addresses allowed to call the API, e.g.
+# ROADWATCH_CORS_ORIGINS=https://roadwatch.vercel.app . Default "*" (any site) is for development.
+CORS_ORIGINS = [o.strip() for o in os.getenv("ROADWATCH_CORS_ORIGINS", "*").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS or ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -305,11 +309,33 @@ def health():
         "mode": ("rfdetr_only" if SEG_ONLY else "yolo_boxes+rfdetr_masks (paired)") if (seg_model is not None and _SEG_IS_RFDETR) else "yolo_only",
     }
 
+# ── Serving many users ───────────────────────────────────────────────────────
+# Inference is CPU-heavy and blocking. It runs in a worker thread so the server keeps answering
+# other requests (map, reports, login) meanwhile, and at most INFER_CONCURRENCY photos are analysed
+# at once per process; the rest wait their turn instead of overloading the CPU.
+INFER_CONCURRENCY = max(1, int(os.getenv("ROADWATCH_INFER_CONCURRENCY", "1")))
+INFER_QUEUE_TIMEOUT = float(os.getenv("ROADWATCH_INFER_QUEUE_TIMEOUT", "60"))   # seconds a request may wait
+MAX_UPLOAD_MB = float(os.getenv("ROADWATCH_MAX_UPLOAD_MB", "15"))
+_infer_slots = asyncio.Semaphore(INFER_CONCURRENCY)
+
+
 @app.post("/predict")
 async def predict(image: UploadFile = File(...)):
     log.info("Received image: %s  size=%s", image.filename, image.size)
-
     raw = await image.read()
+    if len(raw) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"Image is larger than {MAX_UPLOAD_MB:g} MB.")
+    try:
+        await asyncio.wait_for(_infer_slots.acquire(), timeout=INFER_QUEUE_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail="The server is busy analysing other photos. Please try again in a minute.")
+    try:
+        return await run_in_threadpool(_predict_sync, raw)
+    finally:
+        _infer_slots.release()
+
+
+def _predict_sync(raw: bytes):
     try:
         pil = Image.open(io.BytesIO(raw))
         pil = ImageOps.exif_transpose(pil).convert("RGB")   # respect phone rotation
