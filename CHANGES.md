@@ -1,3 +1,16 @@
+# Live road damage detection
+
+- `backend/live.py` (new): WebSocket `/ws/detect`, tracking of defects between frames, limits. Uses the loaded `best.pt`.
+- `backend/app.py`: registers it. Uploaded photos are analysed before live frames. `/predict` answers are unchanged.
+- `frontend/src/pages/LiveCamera.jsx`: live boxes, labels, confidence and GPS over the video; collects one photo per defect.
+  Falls back to `/predict` every 2 s when the live connection is not available.
+- `frontend/src/components/roadwatch/LiveReview.jsx` (new): check, untick, confirm, then save as normal reports.
+- `frontend/src/lib/liveDetection.js`, `liveSocket.js` (new) with tests; `backend/test_live.py` (new).
+- `saveAnalysisReport` can store when the photo was taken (`capture_time`, an existing column). No database change.
+- New package: `websockets`.
+
+---
+
 # PostgreSQL replaces SQLite
 
 - PostgreSQL is the only database the server uses (`DATABASE_URL`). Same ten tables, columns, keys and API responses.

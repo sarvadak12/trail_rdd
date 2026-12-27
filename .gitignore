@@ -45,6 +45,8 @@ backend/uploads/
 backend/.roadwatch_secret
 backend/dev_outbox/
 backend/backups/
+backend/roadwatch.pre-*.db
 
 # Server settings
 deploy/.env
+backend/yolov8n.pt

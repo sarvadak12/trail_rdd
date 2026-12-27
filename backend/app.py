@@ -16,6 +16,7 @@ Optional environment variables:
                         its outlines are only kept where they overlap a detection)
     ROADWATCH_IMGSZ  inference size in pixels (default 640; try 960 or 1280 for close-ups)
     ROADWATCH_AUGMENT  1 = test-time augmentation (flips/scales, slower, often finds more)
+    ROADWATCH_LIVE_IMGSZ  inference size for live camera frames (default 480: faster; photos use ROADWATCH_IMGSZ)
 
 Accounts, email verification and sign-in codes: see .env.example (copy it to backend/.env).
 
@@ -37,6 +38,7 @@ from scoring import assess, canonical, detection_severity, SCORING_VERSION
 from segmentation import attach, box_from_polygon, polygon_area, simplify
 from rfdetr_seg import CLASS_NAMES as RFDETR_CLASSES
 CLASS_IDS = {n: i for i, n in enumerate(RFDETR_CLASSES)}
+import live
 from api import api_app, serve_upload   # accounts, reports, road history (PostgreSQL)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
@@ -317,7 +319,7 @@ def health():
 INFER_CONCURRENCY = max(1, int(os.getenv("ROADWATCH_INFER_CONCURRENCY", "1")))
 INFER_QUEUE_TIMEOUT = float(os.getenv("ROADWATCH_INFER_QUEUE_TIMEOUT", "60"))   # seconds a request may wait
 MAX_UPLOAD_MB = float(os.getenv("ROADWATCH_MAX_UPLOAD_MB", "15"))
-_infer_slots = asyncio.Semaphore(INFER_CONCURRENCY)
+_gate = live.Gate(INFER_CONCURRENCY)      # photos go before live camera frames
 
 # Fair use: each address may ask for this many analyses per minute (per server process), so one
 # client looping requests cannot fill the queue for everyone. 0 switches the limit off.
@@ -351,13 +353,25 @@ async def predict(request: Request, image: UploadFile = File(...)):
     if len(raw) > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(status_code=413, detail=f"Image is larger than {MAX_UPLOAD_MB:g} MB.")
     try:
-        await asyncio.wait_for(_infer_slots.acquire(), timeout=INFER_QUEUE_TIMEOUT)
+        async with _gate.photo(INFER_QUEUE_TIMEOUT):
+            return await run_in_threadpool(_predict_sync, raw)
     except asyncio.TimeoutError:
         raise HTTPException(status_code=503, detail="The server is busy analysing other photos. Please try again in a minute.")
-    try:
-        return await run_in_threadpool(_predict_sync, raw)
-    finally:
-        _infer_slots.release()
+
+
+# ── Live camera (WebSocket /ws/detect, see live.py) ─────────────────────────
+LIVE_IMGSZ = int(os.getenv("ROADWATCH_LIVE_IMGSZ", "480"))
+
+
+def _detect_live(pil):
+    """Boxes from the same best.pt and the same confidence rules as photos, without outlines, for speed."""
+    r = model.predict(source=pil, conf=CONF_THRESHOLD, iou=IOU_THRESHOLD, imgsz=LIVE_IMGSZ, verbose=False)[0]
+    found = [{"box": [min(1.0, max(0.0, v)) for v in box.xyxyn[0].tolist()],
+              "class_name": model.names[int(box.cls[0])], "confidence": round(float(box.conf[0]), 4)} for box in r.boxes]
+    return [d for d in found if d["confidence"] >= _min_conf(d["class_name"])]
+
+
+live.register(app, _detect_live, _gate, CORS_ORIGINS or ["*"])
 
 
 def _predict_sync(raw: bytes):

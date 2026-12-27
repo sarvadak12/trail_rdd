@@ -6,6 +6,7 @@ import PageShell from "@/components/roadwatch/PageShell";
 import PageIntro from "@/components/roadwatch/PageIntro";
 import RoadScanAnimation from "@/components/roadwatch/RoadScanAnimation";
 import LocationPanel from "@/components/roadwatch/LocationPanel";
+import AnalyzeModeTabs from "@/components/roadwatch/AnalyzeModeTabs";
 import { analyzeRoadImage } from "@/services/api";
 import { setAnalysisSession } from "@/lib/analysisSession";
 import { geocodeAddress, lookupArea, readExifGps, requestCurrentPosition, validateCoords } from "@/lib/geo";
@@ -354,6 +355,7 @@ export default function Upload() {
           label="Road inspection"
           title="Inspect a road from one photo."
           description="Upload a photo of the road surface to detect damage and score its condition."
+          actions={<AnalyzeModeTabs />}
         />
 
         <div className="mt-10 grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">

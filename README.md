@@ -198,6 +198,7 @@ Optional environment variables:
 | `ROADWATCH_ENV` | `development` | `production` refuses unsafe settings |
 | `ROADWATCH_DB_POOL_SIZE` / `ROADWATCH_DB_MAX_OVERFLOW` | 5 / 10 | Connections per server process |
 | `ROADWATCH_UPLOADS` | `backend/uploads` | Photo folder |
+| `ROADWATCH_LIVE_MAX_FPS` / `ROADWATCH_LIVE_MAX_SESSIONS` / `ROADWATCH_LIVE_IMGSZ` | 6 / 6 / 480 | Live camera: frames per second per phone, phones at once per server process, inference size |
 | `ROADWATCH_SECRET` | auto-generated | Key used to sign session tokens and photo links and to hash codes |
 | `ROADWATCH_SESSION_HOURS` | 168 | Session length after a successful sign-in code |
 | `ROADWATCH_EMAIL_BACKEND` | `smtp` | `smtp`, or `file` (development outbox) |
@@ -257,15 +258,27 @@ Database endpoints (all JSON; send `Authorization: Bearer <token>` when signed i
 | GET | `/api/road-areas/{id}` | One patch with its full score history |
 | GET | `/api/users` | All accounts (admin only) |
 
+## Live road damage detection
+
+Open **Live camera** (`/camera`). The browser sends small frames to the WebSocket `/ws/detect` (`backend/live.py`), one at
+a time; `best.pt` finds the damage and each defect is followed from frame to frame. A defect seen several times gets one
+photo in "Found so far". **Nothing is saved until you review the photos and confirm**, which needs you to be signed in.
+Each photo then gets the normal full analysis (`/predict`) and is saved through the normal report API. GPS stays in the
+browser until you save.
+
+- Camera and GPS need `https://`, or `http://localhost` on the same computer. A phone opening `http://192.168.x.x:5173`
+  cannot use the camera.
+- Test without going outside: play a road video on another screen and point the camera at it.
+- A box without an outline is scored by its box area, which is larger than the damage, so its score is stricter.
+
 ## Project structure
 
 ```
-backend/   app.py (FastAPI + model), scoring.py (RCI), api.py (REST API), db.py (queries), pg.py (PostgreSQL connections),
+backend/   app.py (FastAPI + model), scoring.py (RCI), api.py (REST API), live.py (live camera), db.py (queries), pg.py (PostgreSQL connections),
            alembic/ (schema migrations), migrate_sqlite_to_postgres.py (move old data),
            test_scoring.py, test_api.py, best.pt
 frontend/  React + Vite + Tailwind; pages/ (Upload, RoadHistory, DeteriorationTracking,
            RoadMap, Reports, Admin …), services/api.js (all backend calls)
-supabase_legacy/  the old Supabase schema (no longer used; kept for reference)
 ```
 
 ## Known limitations
