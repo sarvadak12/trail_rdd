@@ -1,3 +1,21 @@
+# PostgreSQL replaces SQLite
+
+- PostgreSQL is the only database the server uses (`DATABASE_URL`). Same ten tables, columns, keys and API responses.
+- `backend/pg.py`: connection pool (SQLAlchemy + psycopg 3), encrypted remote connections, clear start-up errors.
+- `backend/alembic/`: schema migrations, applied only by `python db.py migrate`. Starting the server changes nothing.
+- `backend/migrate_sqlite_to_postgres.py`: copies `roadwatch.db` in one transaction and saves only if every row reads
+  back identical. The SQLite file is only read. Safe to repeat.
+- Checks that relied on SQLite's one-writer-at-a-time now use database locks: sign-in code attempts, first account =
+  admin, duplicate photos, one road patch per place, patch statistics.
+- Database calls run in worker threads; an unreachable database gives a 503 with a plain message.
+- Photos are written to disk completely before they get their final name.
+- `db.py`, `seed_demo.py` command lines now read `backend/.env`. `.env.<ROADWATCH_ENV>` files are supported.
+- `deploy/`: PostgreSQL service with separate owner / app roles, backup and restore scripts, development database.
+- Tests run on a temporary PostgreSQL database. `test_migration_adds_columns_keeps_data_and_backs_up` tested the old
+  SQLite column upgrade and is replaced by the migration tests in `test_postgres.py`.
+
+---
+
 # Fix: no sign-in code email / "Backend error (404)" on Resend code
 
 - Frontend (`lib/authFlow.js`, `lib/AuthContext.jsx`): the code screen opens only for a real sign-in challenge.

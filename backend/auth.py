@@ -35,6 +35,7 @@ from urllib.parse import quote
 
 import db
 import mailer
+import pg
 from db import DBError
 
 
@@ -158,7 +159,7 @@ def _send_verification(user: dict, code: str, link_token: str) -> bool:
 def _latest_open(conn, user_id: str, purpose: str):
     return conn.execute(
         "SELECT * FROM auth_codes WHERE user_id = ? AND purpose = ? AND consumed_at IS NULL AND invalidated_at IS NULL"
-        " ORDER BY created_at DESC, rowid DESC LIMIT 1", (user_id, purpose)).fetchone()
+        " ORDER BY created_at DESC, row_seq DESC LIMIT 1", (user_id, purpose)).fetchone()
 
 
 def _cooldown_left(row) -> int:
@@ -170,6 +171,7 @@ def _cooldown_left(row) -> int:
 def _send_verification_if_allowed(user_row) -> dict:
     """Send a fresh verification code unless one went out within the cooldown. Returns {email_sent, resend_in}."""
     with db.connect() as conn:
+        pg.lock(conn, f"codes:{user_row['id']}")     # requests at the same moment: one code, one email
         left = _cooldown_left(_latest_open(conn, user_row["id"], "verify_email"))
         if left:
             return {"email_sent": False, "resend_in": left, "cooldown": True}
@@ -267,12 +269,14 @@ def verify_email(email=None, code=None, token=None) -> dict:
     code = _clean_code(code)
     with db.connect() as conn:
         user = conn.execute("SELECT id, email_verified FROM users WHERE email = ?", (email,)).fetchone()
+        if user is not None:
+            pg.lock(conn, f"codes:{user['id']}")
         if user is None:
             raise DBError("That code is not correct.", 400, code="otp_incorrect")
         if user["email_verified"]:
             raise DBError("This email is already verified. You can log in.", 409, code="already_verified")
         row = conn.execute("SELECT * FROM auth_codes WHERE user_id = ? AND purpose = 'verify_email'"
-                           " ORDER BY created_at DESC, rowid DESC LIMIT 1", (user["id"],)).fetchone()
+                           " ORDER BY created_at DESC, row_seq DESC LIMIT 1 FOR UPDATE", (user["id"],)).fetchone()
         result = _check_code(conn, row, "verify_email", code)
         if result is None:
             _consume_verification(conn, row)
@@ -336,6 +340,7 @@ def start_login(email, password) -> dict:
                       email_sent=sent["email_sent"], resend_in=sent["resend_in"])
 
     with db.connect() as conn:
+        pg.lock(conn, f"codes:{user['id']}")
         _check_email_quota(conn, user["id"], "login")
         challenge_id, code, _ = _issue(conn, user["id"], "login", LOGIN_CODE_TTL, with_link=False)
     subject, text, html = mailer.login_code_email(user.get("full_name"), code, LOGIN_CODE_TTL // 60)
@@ -351,7 +356,9 @@ def start_login(email, password) -> dict:
 def _login_row(conn, challenge_id):
     if not isinstance(challenge_id, str) or not challenge_id or len(challenge_id) > 100:
         return None
-    return conn.execute("SELECT * FROM auth_codes WHERE id = ? AND purpose = 'login'", (challenge_id,)).fetchone()
+    # FOR UPDATE: guesses sent at the same moment are checked one after another, so each one counts as an attempt.
+    return conn.execute("SELECT * FROM auth_codes WHERE id = ? AND purpose = 'login' FOR UPDATE",
+                        (challenge_id,)).fetchone()
 
 
 def verify_login(challenge_id, code, user_agent: str | None = None) -> dict:

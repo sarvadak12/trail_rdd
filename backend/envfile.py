@@ -14,8 +14,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load(path: str | None = None) -> list[str]:
-    """Returns the names of the variables it set (never their values)."""
-    path = path or os.path.join(HERE, ".env")
+    """Returns the names of the variables it set (never their values).
+
+    Without a path: when ROADWATCH_ENV is set (for example ROADWATCH_ENV=production python app.py), .env.production
+    is read first and .env only fills in what it leaves out. So each environment can have its own file.
+    """
+    if path is None:
+        name = os.getenv("ROADWATCH_ENV", "").strip().lower()
+        first = load(os.path.join(HERE, f".env.{name}")) if name.isalnum() else []
+        return first + load(os.path.join(HERE, ".env"))
     if not os.path.isfile(path):
         return []
     loaded = []

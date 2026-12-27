@@ -1,13 +1,18 @@
 """
-RoadWatch storage layer — SQLite (one file: backend/roadwatch.db).
+RoadWatch storage layer — PostgreSQL (address in DATABASE_URL; connections and pooling in pg.py).
 
-Replaces Supabase. Holds:
+Holds:
   users              accounts (email + salted PBKDF2 password hash, role user/admin)
   road_areas         road patches: every report within GROUP_RADIUS_M of a patch centre
   road_reports       one row per analysed / reported photo
   damage_detections  one row per detected defect
   quality_history    score timeline per road patch
   notifications      per-user messages (optional)
+  report_votes       confirm / dispute votes on reports
+  auth_codes, auth_sessions, auth_events   sign-in codes, sessions and rate limits (see auth.py)
+
+The tables are created and changed only by Alembic migrations (backend/alembic/versions). Starting the
+server never creates, alters or drops anything: it checks the schema version and stops if it is behind.
 
 Geolocation: each report stores latitude/longitude. A new report joins the nearest
 patch of the SAME ROAD whose centre is within that patch's grouping radius
@@ -17,14 +22,16 @@ from a different road at the same spot (junction, flyover) start their own patch
 Otherwise a new patch is created at that point. Road names, their source
 (osm / address_lookup / photo_stamp / user_entered / place_text / admin / unknown)
 and the address come from osm_match.py. Admin-renamed names are locked.
-Images are files on disk (backend/uploads/); the database stores their URL path.
+Images are files on disk (ROADWATCH_UPLOADS); the database stores their URL path.
 
-Only the Python standard library is used. Command line (run inside backend/):
+Command line (run inside backend/):
     python db.py make-admin you@example.com
     python db.py make-user you@example.com
     python db.py reset-password you@example.com NewPassword123
     python db.py verify-email you@example.com   mark an email address as verified (admin tool)
-    python db.py migrate                     create missing tables / columns / indexes (safe to repeat)
+    python db.py migrate                     create the tables / apply new migrations (safe to repeat)
+    python db.py status                      show the database, its schema version and row counts
+    python db.py backup [folder]             save a compressed copy with pg_dump
     python db.py backfill-osm [limit]        OSM-match patches that have no OSM status yet (locked names kept)
     python db.py find-duplicates             list patches that look like duplicates (report only, no merge)
 """
@@ -37,185 +44,30 @@ import hmac
 import json
 import math
 import os
+import logging
 import re
 import secrets
-import sqlite3
+import shutil
+import subprocess
 import sys
-import threading
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import osm_match
+import pg
 from scoring import canonical, score_to_category
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.getenv("ROADWATCH_DB", os.path.join(HERE, "roadwatch.db"))
+log = logging.getLogger("roadwatch.db")
 GROUP_RADIUS_M = 50.0              # a segment is ~100 m of one road (50 m either side of its centre).
-                                   # The schema default below (75.0) is never used: every insert passes this value.
+                                   # The column default (75.0) is never used: every insert passes this value.
 TOKEN_TTL_S = int(float(os.getenv("ROADWATCH_SESSION_HOURS") or 168) * 3600)   # session length (default: one week)
 TREND_THRESHOLD = 5.0              # score change treated as noise
 
-_lock = threading.Lock()
-
-SCHEMA = """
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS users (
-  id            TEXT PRIMARY KEY,
-  email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  full_name     TEXT,
-  password_hash TEXT NOT NULL,
-  role          TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
-  avatar_url    TEXT,
-  created_at    TEXT NOT NULL,
-  updated_at    TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS road_areas (
-  id                     TEXT PRIMARY KEY,
-  road_name              TEXT NOT NULL DEFAULT 'Unknown Road',
-  city                   TEXT DEFAULT 'Unknown City',
-  centre_lat             REAL NOT NULL,
-  centre_lng             REAL NOT NULL,
-  grouping_radius_meters REAL NOT NULL DEFAULT 75.0,
-  current_quality_score  REAL DEFAULT 100.0,
-  previous_quality_score REAL DEFAULT 100.0,
-  condition_label        TEXT DEFAULT 'Good',
-  trend_status           TEXT DEFAULT 'Insufficient data',
-  first_observed_date    TEXT,
-  latest_observed_date   TEXT,
-  report_count           INTEGER NOT NULL DEFAULT 0,
-  contributor_count      INTEGER NOT NULL DEFAULT 0,
-  is_public              INTEGER NOT NULL DEFAULT 1,
-  created_at             TEXT NOT NULL,
-  updated_at             TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS road_areas_lat_idx ON road_areas (centre_lat, centre_lng);
-
-CREATE TABLE IF NOT EXISTS road_reports (
-  id                       TEXT PRIMARY KEY,
-  user_id                  TEXT REFERENCES users(id) ON DELETE SET NULL,
-  road_area_id             TEXT REFERENCES road_areas(id) ON DELETE SET NULL,
-  image_url                TEXT,
-  annotated_image_url      TEXT,
-  image_hash               TEXT,
-  latitude                 REAL,
-  longitude                REAL,
-  location_source          TEXT,
-  location_accuracy_meters REAL,
-  authenticity_status      TEXT,
-  road_quality_score       REAL,
-  quality_category         TEXT,
-  processing_status        TEXT NOT NULL DEFAULT 'completed',
-  status                   TEXT NOT NULL DEFAULT 'open',
-  model_version            TEXT,
-  scoring_version          TEXT,
-  is_public                INTEGER NOT NULL DEFAULT 0,
-  name                     TEXT,
-  email                    TEXT,
-  location                 TEXT,
-  damage_type              TEXT,
-  description              TEXT,
-  confidence               REAL,
-  detections               TEXT NOT NULL DEFAULT '[]',
-  capture_time             TEXT,
-  created_at               TEXT NOT NULL,
-  updated_at               TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS road_reports_created_idx ON road_reports (created_at);
-CREATE INDEX IF NOT EXISTS road_reports_area_idx    ON road_reports (road_area_id);
-CREATE INDEX IF NOT EXISTS road_reports_user_idx    ON road_reports (user_id);
-
-CREATE TABLE IF NOT EXISTS damage_detections (
-  id                  TEXT PRIMARY KEY,
-  report_id           TEXT NOT NULL REFERENCES road_reports(id) ON DELETE CASCADE,
-  damage_type         TEXT NOT NULL,
-  raw_class           TEXT,
-  confidence          REAL NOT NULL,
-  severity            TEXT NOT NULL,
-  affected_area_ratio REAL DEFAULT 0.0,
-  bbox                TEXT NOT NULL DEFAULT '[0,0,0,0]',
-  created_at          TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS damage_detections_report_idx ON damage_detections (report_id);
-
-CREATE TABLE IF NOT EXISTS quality_history (
-  id               TEXT PRIMARY KEY,
-  road_area_id     TEXT NOT NULL REFERENCES road_areas(id) ON DELETE CASCADE,
-  report_id        TEXT NOT NULL UNIQUE REFERENCES road_reports(id) ON DELETE CASCADE,
-  quality_score    REAL NOT NULL,
-  quality_category TEXT NOT NULL,
-  condition_label  TEXT NOT NULL,
-  map_color        TEXT NOT NULL,
-  report_date      TEXT NOT NULL,
-  damage_summary   TEXT,
-  created_at       TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS quality_history_area_idx ON quality_history (road_area_id, report_date);
-
-CREATE TABLE IF NOT EXISTS report_votes (
-  report_id  TEXT NOT NULL REFERENCES road_reports(id) ON DELETE CASCADE,
-  voter      TEXT NOT NULL,           -- "u:<user id>" when signed in, otherwise "d:<device id>"
-  value      INTEGER NOT NULL,        -- 1 = confirm, -1 = dispute
-  created_at TEXT NOT NULL,
-  PRIMARY KEY (report_id, voter)
-);
-CREATE INDEX IF NOT EXISTS report_votes_report_idx ON report_votes (report_id);
-
-CREATE TABLE IF NOT EXISTS notifications (
-  id         TEXT PRIMARY KEY,
-  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  title      TEXT,
-  message    TEXT,
-  type       TEXT,
-  link       TEXT,
-  is_read    INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL
-);
-
--- One-time codes: email verification (code + link) and the sign-in OTP (see auth.py).
--- Only keyed hashes are stored, never the code or the link token itself.
-CREATE TABLE IF NOT EXISTS auth_codes (
-  id                   TEXT PRIMARY KEY,          -- also the sign-in "challenge id" handed to the browser
-  user_id              TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  purpose              TEXT NOT NULL CHECK (purpose IN ('verify_email', 'login')),
-  code_hash            TEXT NOT NULL,             -- HMAC-SHA256(server secret, purpose:id:code)
-  link_hash            TEXT,                      -- SHA-256 of the verification-link token (verify_email only)
-  attempts             INTEGER NOT NULL DEFAULT 0,
-  send_count           INTEGER NOT NULL DEFAULT 1,
-  expires_at           REAL NOT NULL,             -- epoch seconds: the current code
-  challenge_expires_at REAL NOT NULL,             -- epoch seconds: the whole request (resends included)
-  last_sent_at         REAL NOT NULL,
-  consumed_at          TEXT,                      -- set once, by the one successful verification
-  invalidated_at       TEXT,                      -- replaced by a newer code, or locked after too many attempts
-  invalidated_reason   TEXT,
-  created_at           TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS auth_codes_user_idx ON auth_codes (user_id, purpose, created_at);
-CREATE INDEX IF NOT EXISTS auth_codes_link_idx ON auth_codes (link_hash);
-
--- Signed-in sessions. A token is only accepted while its session row exists, is not revoked and has not expired,
--- so logging out (or changing the password) really ends a session on the server.
-CREATE TABLE IF NOT EXISTS auth_sessions (
-  id           TEXT PRIMARY KEY,
-  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at   TEXT NOT NULL,
-  expires_at   REAL NOT NULL,
-  revoked_at   TEXT,
-  user_agent   TEXT
-);
-CREATE INDEX IF NOT EXISTS auth_sessions_user_idx ON auth_sessions (user_id);
-
--- Rate-limit log: codes emailed and failed password attempts (no codes or passwords are stored here).
-CREATE TABLE IF NOT EXISTS auth_events (
-  key   TEXT NOT NULL,          -- user id or normalised email
-  kind  TEXT NOT NULL,          -- send_verify_email | send_login | login_failed
-  at    REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS auth_events_idx ON auth_events (key, kind, at);
-"""
+TABLES = ("users", "road_areas", "road_reports", "damage_detections", "quality_history", "report_votes",
+          "notifications", "auth_codes", "auth_sessions", "auth_events")
 
 
 class DBError(Exception):
@@ -240,120 +92,65 @@ def new_id() -> str:
 
 @contextmanager
 def connect():
-    """One connection per operation; writes are serialised by a lock."""
-    with _lock:
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-
-# Columns added after the first release. Added with ALTER TABLE ... ADD COLUMN (never dropped or rewritten),
-# so existing rows, ids and relationships are untouched. NULL on old rows means "not recorded".
-MIGRATIONS = {
-    "road_areas": [
-        ("name_source", "TEXT"),             # osm | address_lookup | photo_stamp | user_entered | place_text | admin | unknown
-        ("name_reason", "TEXT"),             # why that source was used (fallback reason)
-        ("name_locked", "INTEGER NOT NULL DEFAULT 0"),   # 1 = admin-renamed: automatic matching never changes it
-        ("osm_status", "TEXT"),              # confirmed | ambiguous | unnamed_road | no_road_nearby | unavailable | disabled
-        ("osm_reason", "TEXT"),
-        ("osm_way_id", "TEXT"),              # set only for a reliable match (confirmed or unnamed_road)
-        ("osm_highway", "TEXT"),
-        ("osm_distance_m", "REAL"),
-        ("locality", "TEXT"),
-        ("district", "TEXT"),
-        ("state", "TEXT"),
-        ("postcode", "TEXT"),
-        ("full_address", "TEXT"),
-        ("renamed_by", "TEXT"),              # users.id of the admin who renamed it
-        ("renamed_at", "TEXT"),
-    ],
-    "road_reports": [
-        ("road_name", "TEXT"),               # road resolved for this photo (the patch name may differ)
-        ("road_name_source", "TEXT"),
-        ("osm_status", "TEXT"),
-        ("osm_way_id", "TEXT"),
-        ("address_json", "TEXT"),            # {locality, city, district, state, postcode, full_address}
-    ],
-    "users": [
-        # Accounts that existed before email verification start unverified (0). Signing in sends them a
-        # verification code first, so no one is locked out and no account is trusted without proof of the email.
-        ("email_verified", "INTEGER NOT NULL DEFAULT 0"),
-        ("email_verified_at", "TEXT"),
-    ],
-}
-
-
-def _missing_columns(conn) -> list[tuple[str, str, str]]:
-    missing = []
-    for table, cols in MIGRATIONS.items():
-        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-        missing += [(table, c, t) for c, t in cols if c not in have]
-    return missing
-
-
-def backup_db(reason: str = "backup") -> str | None:
-    """Consistent copy of the database next to it (SQLite online backup). Returns the path."""
-    if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
-        return None
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    target = f"{os.path.splitext(DB_PATH)[0]}.{reason}-{stamp}.db"
-    src = sqlite3.connect(DB_PATH)
-    dst = sqlite3.connect(target)
+    """One transaction on a pooled connection: committed at the end, rolled back on any error."""
     try:
-        src.backup(dst)
-    finally:
-        dst.close()
-        src.close()
-    return target
+        with pg.connect() as conn:
+            yield conn
+    except pg.Unavailable as exc:
+        log.error("Database unavailable: %s", exc)       # details stay in the server log
+        raise DBError("The database is not available right now. Please try again in a moment.", 503,
+                      code="database_unavailable") from exc
 
 
-def migrate() -> list[str]:
-    """Add missing columns. Safe to run any number of times; backs up the file first when it changes anything."""
-    with _lock:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            missing = _missing_columns(conn)
-        finally:
-            conn.close()
-    if not missing:
-        return []
-    had_data = False
-    with connect() as conn:
-        had_data = conn.execute("SELECT COUNT(*) FROM road_areas").fetchone()[0] > 0 or \
-            conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0
-    if had_data:
-        path = backup_db("pre-migration")
-        if path:
-            print(f"RoadWatch: database backed up to {path} before adding columns.", file=sys.stderr)
-    with connect() as conn:
-        for table, col, decl in _missing_columns(conn):     # re-check inside the lock
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-    return [f"{t}.{c}" for t, c, _ in missing]
+def lock_reports(conn) -> None:
+    """One change to reports / road patches at a time (as with SQLite), so two photos saved together cannot
+    create the same patch twice or leave its counts and scores out of date. Held until the transaction ends."""
+    pg.lock(conn, "reports")
 
 
-# Indexes on migrated columns (created after the columns exist; IF NOT EXISTS makes them safe to repeat).
-POST_MIGRATION_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS road_areas_osm_way_idx ON road_areas (osm_way_id)",
-    "CREATE INDEX IF NOT EXISTS road_reports_user_hash_idx ON road_reports (user_id, image_hash)",
-)
-
+# ── schema ──────────────────────────────────────────────────────────────────
 
 def init_db() -> None:
-    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-    with connect() as conn:
-        conn.executescript(SCHEMA)
-    migrate()
-    with connect() as conn:
-        for sql in POST_MIGRATION_INDEXES:
-            conn.execute(sql)
+    """Create the tables / apply pending migrations (Alembic). Existing data is kept; safe to repeat."""
+    pg.upgrade()
+
+
+def check_ready() -> None:
+    """Called when the server starts. Changes nothing; stops with a clear message if the database is not ready."""
+    current, needed = pg.revisions()
+    if current != needed:
+        raise pg.ConfigError(
+            f"The database {pg.describe()} is not ready: its schema version is {current or 'empty'}, this code needs "
+            f"{needed}. Run:  python db.py migrate")
+    log.info("Database: PostgreSQL %s (schema %s)", pg.describe(), current)
+
+
+def backup_db(reason: str = "backup", folder: str | None = None) -> str:
+    """Consistent copy of the whole database (pg_dump, custom format). Returns the file path."""
+    tool = shutil.which("pg_dump")
+    if not tool:
+        raise DBError("pg_dump was not found. Install the PostgreSQL client tools (same major version as the "
+                      "server or newer).")
+    folder = folder or os.getenv("ROADWATCH_BACKUPS") or os.path.join(HERE, "backups")
+    os.makedirs(folder, exist_ok=True)
+    target = os.path.join(folder, f"roadwatch.{reason}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.dump")
+    url = pg.database_url()
+    env = dict(os.environ)
+    for var, value in (("PGHOST", url.host), ("PGPORT", url.port), ("PGUSER", url.username),
+                       ("PGPASSWORD", url.password), ("PGDATABASE", url.database)):
+        if value:
+            env[var] = str(value)                        # not on the command line, where other users could see it
+    for key, value in url.query.items():
+        if key in ("sslmode", "sslrootcert", "sslcert", "sslkey"):
+            env["PG" + key.upper()] = str(value)
+    done = subprocess.run([tool, "--format=custom", "--no-owner", "--no-privileges", f"--file={target}"],
+                          env=env, capture_output=True, text=True)
+    if done.returncode != 0:
+        if os.path.exists(target):
+            os.remove(target)
+        raise DBError(f"Backup failed: {done.stderr.strip()[-500:]}")
+    os.chmod(target, 0o600)                              # it holds emails and password hashes
+    return target
 
 
 # ── passwords & tokens ─────────────────────────────────────────────────────
@@ -467,7 +264,7 @@ def revoke_session(session_id: str | None) -> None:
 def revoke_user_sessions(user_id: str, keep_session_id: str | None = None) -> int:
     with connect() as conn:
         cur = conn.execute(
-            "UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND id IS NOT ?",
+            "UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND id IS DISTINCT FROM ?",
             (now(), user_id, keep_session_id))
         return cur.rowcount
 
@@ -530,6 +327,7 @@ def create_user(email: str, password: str, full_name: str | None = None, verifie
     validate_password(password)
     full_name = validate_full_name(full_name)
     with connect() as conn:
+        pg.lock(conn, "register")          # two sign-ups at once: one email each, and only one "first" account
         if conn.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
             raise DBError("An account with this email already exists.", 409, code="email_taken")
         # The very first account becomes admin, so a fresh install has one.
@@ -544,7 +342,7 @@ def create_user(email: str, password: str, full_name: str | None = None, verifie
         return public_user(conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone())
 
 
-def get_user_row_by_email(email) -> sqlite3.Row | None:
+def get_user_row_by_email(email) -> pg.Row | None:
     with connect() as conn:
         return conn.execute("SELECT * FROM users WHERE email = ?", (normalise_email(email),)).fetchone()
 
@@ -818,6 +616,7 @@ def rename_area(area_id: str, viewer: dict | None, road_name=None, city=None, lo
     if viewer.get("role") != "admin":
         raise DBError("Only admins can rename road areas.", 403)
     with connect() as conn:
+        lock_reports(conn)
         # role is re-read from the database: a demoted admin's old token stops working at once
         row = conn.execute("SELECT role FROM users WHERE id = ?", (viewer.get("id"),)).fetchone()
         if row is None or row["role"] != "admin":
@@ -853,6 +652,7 @@ def rematch_area(area_id: str, viewer: dict | None) -> dict:
     a = get_area(area_id)
     info = osm_match.resolve_location(a["centre_lat"], a["centre_lng"], {"location": None})
     with connect() as conn:
+        lock_reports(conn)
         _store_rematch(conn, area_id, info)
     return get_area(area_id)
 
@@ -889,6 +689,7 @@ def backfill_osm(limit: int = 100) -> dict:
         a = get_area(aid)
         info = osm_match.resolve_location(a["centre_lat"], a["centre_lng"], {})
         with connect() as conn:
+            lock_reports(conn)
             _store_rematch(conn, aid, info)
         done["checked"] += 1
         done["confirmed"] += info["osm_status"] == "confirmed"
@@ -923,7 +724,7 @@ def refresh_area(conn, area_id: str | None) -> None:
     ).fetchone()
     scores = [r[0] for r in conn.execute(
         "SELECT road_quality_score FROM road_reports WHERE road_area_id = ? AND road_quality_score IS NOT NULL"
-        " ORDER BY created_at DESC, rowid DESC", (area_id,)).fetchall()]
+        " ORDER BY created_at DESC, row_seq DESC", (area_id,)).fetchall()]
     current = scores[0] if scores else None
     previous = scores[1] if len(scores) > 1 else current
     baseline = sum(scores[1:4]) / len(scores[1:4]) if len(scores) > 1 else None
@@ -1000,6 +801,7 @@ def save_report(data: dict, user: dict | None, image_path: str | None, scored: d
 
     image_hash = _text(data.get("image_hash"))
     with connect() as conn:
+        lock_reports(conn)
         existing = conn.execute("SELECT user_id FROM road_reports WHERE id = ?", (rid,)).fetchone()
         if existing is not None:
             if existing["user_id"] != (user or {}).get("id"):
@@ -1120,7 +922,7 @@ def _serialize_reports(conn, rows, voter: str | None = None, viewer: dict | None
     marks = ",".join("?" * len(ids))
     dets: dict[str, list] = {}
     for d in conn.execute(
-        f"SELECT * FROM damage_detections WHERE report_id IN ({marks}) ORDER BY confidence DESC", ids
+        f"SELECT * FROM damage_detections WHERE report_id IN ({marks}) ORDER BY confidence DESC, row_seq", ids
     ).fetchall():
         dets.setdefault(d["report_id"], []).append({
             "id": d["id"], "damage_type": d["damage_type"], "confidence": d["confidence"],
@@ -1129,7 +931,7 @@ def _serialize_reports(conn, rows, voter: str | None = None, viewer: dict | None
         })
     votes: dict[str, dict] = {}
     for v in conn.execute(
-        f"SELECT report_id, SUM(value = 1) AS c, SUM(value = -1) AS d FROM report_votes"
+        "SELECT report_id, COUNT(*) FILTER (WHERE value = 1) AS c, COUNT(*) FILTER (WHERE value = -1) AS d FROM report_votes"
         f" WHERE report_id IN ({marks}) GROUP BY report_id", ids
     ).fetchall():
         votes[v["report_id"]] = {"confirms": int(v["c"] or 0), "disputes": int(v["d"] or 0)}
@@ -1143,7 +945,7 @@ def _serialize_reports(conn, rows, voter: str | None = None, viewer: dict | None
     for r in rows:
         item = {k: r[k] for k in r.keys()
                 if k not in ("full_name", "area_road_name", "area_city", "area_name_source", "area_osm_status",
-                             "address_json")}
+                             "address_json", "row_seq")}
         item["address"] = json.loads(r["address_json"]) if r["address_json"] else None
         item["votes"] = {**votes.get(r["id"], {"confirms": 0, "disputes": 0}), "mine": mine.get(r["id"], 0)}
         item["is_public"] = bool(r["is_public"])
@@ -1190,7 +992,8 @@ def list_reports(viewer: dict | None, f: dict) -> tuple[list[dict], int]:
             clauses.append("0 = 1")          # "my reports" without a signed-in user: none (not everyone's)
     if f.get("search"):
         term = f"%{f['search'].strip()}%"
-        clauses.append("(a.road_name LIKE ? OR a.city LIKE ? OR r.location LIKE ? OR r.description LIKE ?)")
+        clauses.append("(a.road_name ILIKE ? ESCAPE '' OR a.city ILIKE ? ESCAPE '' OR r.location ILIKE ? ESCAPE ''"
+                       " OR r.description ILIKE ? ESCAPE '')")
         params += [term] * 4
     if f.get("damage_type"):
         clauses.append("EXISTS (SELECT 1 FROM damage_detections d WHERE d.report_id = r.id AND d.damage_type = ?)"
@@ -1208,6 +1011,8 @@ def list_reports(viewer: dict | None, f: dict) -> tuple[list[dict], int]:
         order_expr = "(SELECT COALESCE(SUM(v.value), 0) FROM report_votes v WHERE v.report_id = r.id)"
     else:
         order_expr = f"r.{col if col in _SORTABLE else 'created_at'}"
+    if col == "quality_category":      # plain letter order on every server; empty ones count as lowest
+        order_expr = f"(r.quality_category IS NOT NULL) {direction}, r.quality_category COLLATE \"C\""
     if col == "road_quality_score":   # unrated reports go last either way
         order_expr = f"(r.road_quality_score IS NULL) ASC, {order_expr}"
 
@@ -1218,7 +1023,7 @@ def list_reports(viewer: dict | None, f: dict) -> tuple[list[dict], int]:
             "SELECT COUNT(*) FROM road_reports r LEFT JOIN road_areas a ON a.id = r.road_area_id" + where_sql, params
         ).fetchone()[0]
         rows = conn.execute(
-            f"{_REPORT_SELECT}{where_sql} ORDER BY {order_expr} {direction}, r.rowid {direction} LIMIT ? OFFSET ?",
+            f"{_REPORT_SELECT}{where_sql} ORDER BY {order_expr} {direction}, r.row_seq {direction} LIMIT ? OFFSET ?",
             params + [limit, (page - 1) * limit],
         ).fetchall()
         return _serialize_reports(conn, rows, f.get("voter"), viewer), total
@@ -1262,6 +1067,7 @@ def delete_report(report_id: str, viewer: dict | None) -> str | None:
     if not viewer:
         raise DBError("Sign in first.", 401)
     with connect() as conn:
+        lock_reports(conn)
         row = conn.execute("SELECT user_id, road_area_id, image_url FROM road_reports WHERE id = ?",
                            (report_id,)).fetchone()
         if row is None:
@@ -1306,7 +1112,7 @@ def list_detections(viewer: dict | None, f: dict) -> list[dict]:
             "SELECT d.*, r.latitude, r.longitude, r.created_at AS report_created_at, a.road_name"
             " FROM damage_detections d JOIN road_reports r ON r.id = d.report_id"
             " LEFT JOIN road_areas a ON a.id = r.road_area_id"
-            f" WHERE {' AND '.join(clauses)} ORDER BY d.created_at DESC LIMIT ?", params + [limit]
+            f" WHERE {' AND '.join(clauses)} ORDER BY d.created_at DESC, d.row_seq LIMIT ?", params + [limit]
         ).fetchall()
     return [{
         "id": d["id"], "report_id": d["report_id"], "damage_type": d["damage_type"],
@@ -1328,7 +1134,7 @@ def list_areas(with_reports: bool = False, limit: int = 200) -> list[dict]:
     sql = "SELECT * FROM road_areas"
     if with_reports:
         sql += " WHERE report_count > 0"
-    sql += " ORDER BY latest_observed_date DESC LIMIT ?"
+    sql += " ORDER BY latest_observed_date DESC NULLS LAST, id LIMIT ?"
     with connect() as conn:
         return [_area_dict(r) for r in conn.execute(sql, (max(1, min(limit, 2000)),)).fetchall()]
 
@@ -1344,10 +1150,10 @@ def get_area(area_id: str) -> dict:
 def area_history(area_id: str) -> list[dict]:
     with connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM quality_history WHERE road_area_id = ? ORDER BY report_date, rowid", (area_id,)).fetchall()
+            "SELECT * FROM quality_history WHERE road_area_id = ? ORDER BY report_date, row_seq", (area_id,)).fetchall()
     out = []
     for r in rows:
-        h = {k: r[k] for k in r.keys()}
+        h = {k: r[k] for k in r.keys() if k != "row_seq"}
         h["damage_summary"] = json.loads(h["damage_summary"] or "{}")
         out.append(h)
     return out
@@ -1373,30 +1179,61 @@ def user_stats(user_id: str) -> dict:
 
 # ── command line ────────────────────────────────────────────────────────────
 
+def status() -> str:
+    current, needed = pg.revisions()
+    lines = [f"Database : {pg.describe()}", f"Schema   : {current or 'empty'} (this code needs {needed})"]
+    if current == needed:
+        with connect() as conn:
+            lines += [f"{t:<18} {conn.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0]:>8}" for t in TABLES]
+    return "\n".join(lines)
+
+
+def _main(argv: list[str]) -> None:
+    cmd, n = (argv[1] if len(argv) > 1 else ""), len(argv)
+    if n == 2 and cmd == "migrate":
+        before, needed = pg.revisions()
+        if before and before != needed:
+            print(f"Backup saved before migrating: {backup_db('pre-migration')}")
+        init_db()
+        print(f"Schema version: {before or 'empty'} -> {needed}. Existing data was kept." if before != needed
+              else f"Already up to date (schema {needed}). Nothing was changed.")
+        return
+    if n == 2 and cmd == "status":
+        print(status())
+        return
+    if n in (2, 3) and cmd == "backup":
+        print(f"Backup saved: {backup_db('backup', argv[2] if n == 3 else None)}")
+        return
+    known = {"make-admin": (3,), "make-user": (3,), "verify-email": (3,), "reset-password": (4,),
+             "backfill-osm": (2, 3), "find-duplicates": (2,)}
+    if n not in known.get(cmd, ()):
+        print(__doc__)
+        return
+    check_ready()
+    if cmd in ("make-admin", "make-user"):
+        u = set_role(argv[2], "admin" if cmd == "make-admin" else "user")
+        print(f"{u['email']} is now {u['role']}.")
+    elif cmd == "verify-email":
+        u = admin_verify_email(argv[2])
+        print(f"{u['email']} is now verified.")
+    elif cmd == "reset-password":
+        u = reset_password(argv[2], argv[3])
+        print(f"Password changed for {u['email']}.")
+    elif cmd == "backfill-osm":
+        print(backfill_osm(int(argv[2]) if n == 3 else 100))
+    elif cmd == "find-duplicates":
+        pairs = find_duplicate_areas()
+        for p in pairs:
+            print(f"{p['distance_m']:>6} m  {p['a_name']} ({p['a_reports']} reports, {p['a']})"
+                  f"  <->  {p['b_name']} ({p['b_reports']} reports, {p['b']})")
+        print(f"{len(pairs)} possible duplicate pair(s). Nothing was merged.")
+
+
 if __name__ == "__main__":
-    init_db()
+    import envfile
+    envfile.load()
     try:
-        if len(sys.argv) == 3 and sys.argv[1] in ("make-admin", "make-user"):
-            u = set_role(sys.argv[2], "admin" if sys.argv[1] == "make-admin" else "user")
-            print(f"{u['email']} is now {u['role']}.")
-        elif len(sys.argv) == 3 and sys.argv[1] == "verify-email":
-            u = admin_verify_email(sys.argv[2])
-            print(f"{u['email']} is now verified.")
-        elif len(sys.argv) == 2 and sys.argv[1] == "migrate":
-            print("Database is up to date (tables, columns and indexes checked; nothing was deleted).")
-        elif len(sys.argv) == 4 and sys.argv[1] == "reset-password":
-            u = reset_password(sys.argv[2], sys.argv[3])
-            print(f"Password changed for {u['email']}.")
-        elif len(sys.argv) in (2, 3) and sys.argv[1] == "backfill-osm":
-            print(backfill_osm(int(sys.argv[2]) if len(sys.argv) == 3 else 100))
-        elif len(sys.argv) == 2 and sys.argv[1] == "find-duplicates":
-            pairs = find_duplicate_areas()
-            for p in pairs:
-                print(f"{p['distance_m']:>6} m  {p['a_name']} ({p['a_reports']} reports, {p['a']})"
-                      f"  <->  {p['b_name']} ({p['b_reports']} reports, {p['b']})")
-            print(f"{len(pairs)} possible duplicate pair(s). Nothing was merged.")
-        else:
-            print(__doc__)
-    except DBError as exc:
-        print(f"Error: {exc}")
+        _main(sys.argv)
+    except (DBError, pg.ConfigError, pg.Unavailable) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)

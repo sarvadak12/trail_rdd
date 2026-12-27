@@ -9,7 +9,7 @@ RoadWatch is a web app where a user uploads a road photo. A YOLOv8 model finds t
 - **Location**: from the photo's EXIF GPS, the browser's GPS, or entered by hand.
 - **Historical analysis**: per-road timelines, deterioration trend (Improving / Stable / Deteriorating), damage-type breakdown, a map coloured by condition, and an admin dashboard.
 - **Reports**: saved per user (private or public), with PDF/JSON export and a public manual report form.
-- **Self-contained**: one Python backend with a SQLite database and local photo storage — no cloud account needed.
+- **Self-contained**: one Python backend, a PostgreSQL database and photo storage, all on a server you control.
 
 ## Architecture
 
@@ -20,7 +20,7 @@ React (Vite) frontend  ──────────────▶  FastAPI ba
                                           └─ /uploads/...      stored photos
                                                    │
                                                    ▼
-                                     SQLite database  backend/roadwatch.db  (db.py)
+                                     PostgreSQL  (DATABASE_URL; db.py, pg.py, alembic/)
                                           ├─ users              email + hashed password, role, email_verified
                                           ├─ auth_codes         hashed one-time codes (email verification, sign-in)
                                           ├─ auth_sessions      server-side sessions (logout really ends them)
@@ -30,8 +30,8 @@ React (Vite) frontend  ──────────────▶  FastAPI ba
                                           └─ quality_history    score timeline per patch
 ```
 
-There is nothing to install or configure for the database: `roadwatch.db` and the `uploads/`
-folder are created the first time the backend starts.
+Setting up the database, moving data from the old SQLite file, backups and permissions:
+**[docs/POSTGRESQL.md](docs/POSTGRESQL.md)**.
 
 ## Model
 
@@ -146,7 +146,7 @@ The backend re-scores every saved analysis from its detections, so saved scores 
 python db.py make-admin someone@example.com
 python db.py reset-password someone@example.com NewPassword123
 python db.py verify-email someone@example.com     # mark an address verified (e.g. before email is set up)
-python db.py migrate                              # create missing tables/columns/indexes (safe to repeat)
+python db.py migrate                              # create the tables / apply new migrations (safe to repeat)
 ```
 
 ### Email setup
@@ -181,8 +181,10 @@ email address is shown only to its owner and admins.
 cd backend
 python -m venv .venv && .venv\Scripts\activate      # Windows  (Linux/macOS: source .venv/bin/activate)
 pip install -r requirements.txt
+copy .env.example .env                              # then set DATABASE_URL (Linux/macOS: cp)
+python db.py migrate                                # creates the tables
 python app.py                                       # open http://localhost:8000/docs
-python -m pytest -q                                 # scoring + API tests (needs: pip install pytest)
+python -m pytest -q                                 # needs: pip install pytest, ROADWATCH_TEST_DATABASE_URL
 ```
 
 Optional environment variables:
@@ -192,7 +194,9 @@ Optional environment variables:
 | `ROADWATCH_CONF` | 0.25 | Confidence threshold |
 | `ROADWATCH_IOU` | 0.5 | NMS IoU |
 | `ROADWATCH_MODEL` | `best.pt` | Model weights file |
-| `ROADWATCH_DB` | `backend/roadwatch.db` | Database file |
+| `DATABASE_URL` | — (required) | PostgreSQL address: `postgresql+psycopg://user:password@host:5432/roadwatch` |
+| `ROADWATCH_ENV` | `development` | `production` refuses unsafe settings |
+| `ROADWATCH_DB_POOL_SIZE` / `ROADWATCH_DB_MAX_OVERFLOW` | 5 / 10 | Connections per server process |
 | `ROADWATCH_UPLOADS` | `backend/uploads` | Photo folder |
 | `ROADWATCH_SECRET` | auto-generated | Key used to sign session tokens and photo links and to hash codes |
 | `ROADWATCH_SESSION_HOURS` | 168 | Session length after a successful sign-in code |
@@ -256,7 +260,8 @@ Database endpoints (all JSON; send `Authorization: Bearer <token>` when signed i
 ## Project structure
 
 ```
-backend/   app.py (FastAPI + model), scoring.py (RCI), api.py (REST API), db.py (SQLite),
+backend/   app.py (FastAPI + model), scoring.py (RCI), api.py (REST API), db.py (queries), pg.py (PostgreSQL connections),
+           alembic/ (schema migrations), migrate_sqlite_to_postgres.py (move old data),
            test_scoring.py, test_api.py, best.pt
 frontend/  React + Vite + Tailwind; pages/ (Upload, RoadHistory, DeteriorationTracking,
            RoadMap, Reports, Admin …), services/api.js (all backend calls)
@@ -267,5 +272,5 @@ supabase_legacy/  the old Supabase schema (no longer used; kept for reference)
 
 - Each image is judged on its own. Bounding-box area is only an approximation of the damaged area, especially for long, thin cracks; a segmentation model would measure it more accurately.
 - A signed photo link keeps working until it expires (6–12 hours), even if someone copies it.
-- SQLite suits a single server and a demo. For many simultaneous users, the same tables can move to PostgreSQL (with PostGIS for map queries).
+- Photos are stored on the backend server's disk, so all devices should use the one hosted backend. Several backend servers would need shared or object storage.
 - There are no password-reset emails yet; an admin resets passwords from the command line.

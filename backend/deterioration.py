@@ -111,7 +111,7 @@ def segments(viewer: dict | None, absolute=lambda p: p) -> list[dict]:
             "SELECT r.id, r.road_area_id, r.created_at, r.road_quality_score, r.quality_category, r.location,"
             " r.image_url, r.annotated_image_url, r.name, u.full_name"
             " FROM road_reports r LEFT JOIN users u ON u.id = r.user_id"
-            f" WHERE r.road_area_id IS NOT NULL AND {where} ORDER BY r.created_at", args).fetchall()
+            f" WHERE r.road_area_id IS NOT NULL AND {where} ORDER BY r.created_at, r.row_seq", args).fetchall()
         if not rows:
             return []
         ids = sorted({r["road_area_id"] for r in rows})

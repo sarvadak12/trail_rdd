@@ -20,11 +20,14 @@ import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
-import db
-from scoring import assess
+import envfile
+
+envfile.load()      # DATABASE_URL and ROADWATCH_UPLOADS from backend/.env
+import db  # noqa: E402
+from scoring import assess  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-UPLOAD_DIR = os.getenv("ROADWATCH_UPLOADS", os.path.join(db.HERE, "uploads"))
+UPLOAD_DIR = os.getenv("ROADWATCH_UPLOADS") or os.path.join(db.HERE, "uploads")
 NS = uuid.UUID("6f1c2d1e-0d7a-4c1e-9a55-2a7e0b9d0001")
 
 
@@ -185,7 +188,7 @@ def remove():
 
 
 def add():
-    db.init_db()
+    db.check_ready()
     os.makedirs(os.path.join(UPLOAD_DIR, "reports"), exist_ok=True)
     now = datetime.now(timezone.utc)
     added = 0
@@ -205,7 +208,8 @@ def add():
                          (area, when, when, rid))
             conn.execute("UPDATE quality_history SET report_date = ?, created_at = ? WHERE report_id = ?", (when, when, rid))
             for k in range(confirms + disputes):
-                conn.execute("INSERT OR IGNORE INTO report_votes (report_id, voter, value, created_at) VALUES (?,?,?,?)",
+                conn.execute("INSERT INTO report_votes (report_id, voter, value, created_at) VALUES (?,?,?,?)"
+                             " ON CONFLICT DO NOTHING",
                              (rid, f"d:demo-voter-{k:03d}", 1 if k < confirms else -1, when))
         added += 1
     series = add_series() if "--series" in sys.argv else 0   # example roads now ship with the website itself

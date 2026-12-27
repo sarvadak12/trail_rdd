@@ -1,7 +1,7 @@
 """
 End-to-end tests for the database API (no model needed).
 Run:  cd backend && python -m pytest -q
-Uses a temporary database and upload folder.
+Uses a temporary PostgreSQL database (created by conftest.py) and a temporary upload folder.
 """
 
 import asyncio
@@ -15,7 +15,6 @@ import uuid
 import pytest
 
 TMP = tempfile.mkdtemp(prefix="roadwatch_test_")
-os.environ["ROADWATCH_DB"] = os.path.join(TMP, "test.db")
 os.environ["ROADWATCH_UPLOADS"] = os.path.join(TMP, "uploads")
 os.environ["ROADWATCH_SECRET"] = "test-secret"
 os.environ["ROADWATCH_OSM"] = "0"          # no network in tests; OSM logic is tested with fixtures
@@ -370,29 +369,6 @@ def test_report_stores_resolved_address_fields(tokens):
     s, area = call("GET", f"/road-areas/{r['road_area_id']}")
     assert area["locality"] == "Moshi" and area["state"] == "Maharashtra" and area["full_address"].startswith("12, Addr")
     assert area["name_source"] == "photo_stamp" and area["osm_status"] == "disabled"
-
-
-def test_migration_adds_columns_keeps_data_and_backs_up(tmp_path):
-    import sqlite3
-    import db
-    old_path = db.DB_PATH
-    path = str(tmp_path / "old.db")
-    conn = sqlite3.connect(path)
-    conn.executescript(db.SCHEMA)          # the original tables, without the new columns
-    conn.execute("INSERT INTO road_areas (id, road_name, city, centre_lat, centre_lng, created_at, updated_at)"
-                 " VALUES ('a1', 'Old Road, Kothrud', 'Pune', 18.5, 73.8, 'x', 'x')")
-    conn.commit()
-    conn.close()
-    try:
-        db.DB_PATH = path
-        added = db.migrate()
-        assert "road_areas.name_locked" in added and "road_reports.road_name_source" in added
-        assert db.migrate() == []                                  # repeatable
-        a = db.get_area("a1")
-        assert a["road_name"] == "Old Road, Kothrud" and a["name_locked"] == 0 and a["name_source"] is None
-        assert any(p.name.startswith("old.pre-migration-") for p in tmp_path.iterdir())
-    finally:
-        db.DB_PATH = old_path
 
 
 def test_failed_osm_check_is_filled_by_a_later_report(tokens):

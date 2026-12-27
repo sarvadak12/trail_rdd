@@ -1,0 +1,83 @@
+# RoadWatch production stack on your own server: PostgreSQL, backend (API + model), Caddy (automatic HTTPS).
+# Usage (on the server, in this folder):
+#   cp .env.example .env    # then fill it in
+#   docker compose up -d --build
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in deploy/.env}
+      ROADWATCH_DB_OWNER_PASSWORD: ${ROADWATCH_DB_OWNER_PASSWORD:?set it in deploy/.env}
+      ROADWATCH_DB_APP_PASSWORD: ${ROADWATCH_DB_APP_PASSWORD:?set it in deploy/.env}
+    volumes:
+      - roadwatch-db:/var/lib/postgresql/data      # the database: survives restarts, rebuilds and updates
+      - ./postgres/create-roles.sh:/docker-entrypoint-initdb.d/10-roadwatch.sh:ro
+    ports:
+      - "127.0.0.1:5432:5432"      # this server only. From elsewhere: SSH tunnel (docs/POSTGRESQL.md)
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "roadwatch_app", "-d", "roadwatch"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Applies database migrations, then exits. The backend starts only if this succeeded.
+  migrate:
+    build: ../backend
+    image: roadwatch-backend
+    restart: "no"
+    command: ["python", "db.py", "migrate"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://roadwatch_owner:${ROADWATCH_DB_OWNER_PASSWORD}@postgres:5432/roadwatch
+      POSTGRES_PASSWORD: ""
+    volumes:
+      - roadwatch-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    image: roadwatch-backend
+    build: ../backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://roadwatch_app:${ROADWATCH_DB_APP_PASSWORD}@postgres:5432/roadwatch
+      POSTGRES_PASSWORD: ""               # the web server never sees the administrator passwords
+      ROADWATCH_DB_OWNER_PASSWORD: ""
+    volumes:
+      - roadwatch-data:/data          # uploaded photos survive rebuilds
+    expose:
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          memory: ${BACKEND_MEMORY_LIMIT:-6g}
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DOMAIN=${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  roadwatch-db:
+  roadwatch-data:
+  caddy-data:
+  caddy-config:

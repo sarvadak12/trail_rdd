@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.roadwatch_secret
+roadwatch.db*
+uploads/
+dev_outbox/
+__pycache__/
+*.pyc
+test_*
+conftest.py
+backups/
+demo/

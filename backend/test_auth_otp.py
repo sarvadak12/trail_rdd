@@ -8,7 +8,6 @@ import asyncio
 import hashlib
 import json
 import os
-import sqlite3
 import uuid
 
 import pytest
@@ -24,12 +23,8 @@ import mailer  # noqa: E402
 
 
 def rows(sql, *args):
-    conn = sqlite3.connect(db.DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
+    with db.connect() as conn:
         return conn.execute(sql, args).fetchall()
-    finally:
-        conn.close()
 
 
 @pytest.fixture(autouse=True)
@@ -530,9 +525,9 @@ def test_migration_is_repeatable_and_keeps_users():
     db.init_db()
     db.init_db()
     assert rows("SELECT id, email, password_hash FROM users ORDER BY id") == before
-    cols = {r[1] for r in rows("PRAGMA table_info(users)")}
+    cols = {r[0] for r in rows("SELECT column_name FROM information_schema.columns WHERE table_name = 'users'")}
     assert {"email_verified", "email_verified_at"} <= cols
-    tables = {r[0] for r in rows("SELECT name FROM sqlite_master WHERE type='table'")}
+    tables = {r[0] for r in rows("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")}
     assert {"auth_codes", "auth_sessions", "auth_events"} <= tables
 
 

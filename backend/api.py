@@ -24,8 +24,10 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import time
+import uuid
 from urllib.parse import urlencode
 
 from PIL import Image, ImageOps
@@ -39,9 +41,13 @@ import auth
 import db
 import deterioration
 import osm_match
+import pg
 from scoring import assess
 
-UPLOAD_DIR = os.getenv("ROADWATCH_UPLOADS", os.path.join(db.HERE, "uploads"))
+log = logging.getLogger("roadwatch.api")
+
+# Photos live here for good, so in production this must be a persistent disk (see check_settings below).
+UPLOAD_DIR = os.getenv("ROADWATCH_UPLOADS") or os.path.join(db.HERE, "uploads")
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_SIDE = 2560
 
@@ -65,14 +71,18 @@ def _bearer(request: Request) -> str | None:
     return header[7:].strip() if header.lower().startswith("bearer ") else None
 
 
-def current_session(request: Request) -> dict | None:
+# The database is on the network, so every call to it runs in a worker thread (run_in_threadpool):
+# one slow query must not hold up everyone else's requests.
+
+async def current_session(request: Request) -> dict | None:
     """{"uid", "sid"} for a live session (created only after a correct sign-in code), else None."""
-    return db.read_session(_bearer(request))
+    token = _bearer(request)
+    return await run_in_threadpool(db.read_session, token) if token else None
 
 
-def current_user(request: Request) -> dict | None:
-    session = current_session(request)
-    return db.get_user(session["uid"]) if session else None
+async def current_user(request: Request) -> dict | None:
+    session = await current_session(request)
+    return await run_in_threadpool(db.get_user, session["uid"]) if session else None
 
 
 # ── signed photo links ─────────────────────────────────────────────────────
@@ -172,32 +182,34 @@ async def login_resend(request: Request):
 
 @guarded
 async def logout(request: Request):
-    session = current_session(request)
+    session = await current_session(request)
     if session:
-        db.revoke_session(session["sid"])
+        await run_in_threadpool(db.revoke_session, session["sid"])
     return ok({"ok": True})
 
 
 @guarded
 async def me(request: Request):
-    user = current_user(request)
+    user = await current_user(request)
     if not user:
         return fail("Not signed in.", 401)
     if request.method == "PATCH":
         data = await body_json(request)
         name = data.get("full_name")
-        user = db.update_user(user["id"], db.validate_full_name(name) if name is not None else None,
-                              data.get("avatar_url"))
-    return ok({**user, **db.user_stats(user["id"])})
+        user = await run_in_threadpool(db.update_user, user["id"],
+                                       db.validate_full_name(name) if name is not None else None,
+                                       data.get("avatar_url"))
+    return ok({**user, **await run_in_threadpool(db.user_stats, user["id"])})
 
 
 @guarded
 async def password(request: Request):
-    session = current_session(request)
+    session = await current_session(request)
     if not session:
         return fail("Not signed in.", 401)
     data = await body_json(request)
-    db.change_password(session["uid"], data.get("current_password"), data.get("new_password"), session["sid"])
+    await run_in_threadpool(db.change_password, session["uid"], data.get("current_password"), data.get("new_password"),
+                            session["sid"])
     return ok({"ok": True})
 
 
@@ -215,7 +227,19 @@ def _store_image(raw: bytes, report_id: str) -> str:
     folder = os.path.join(UPLOAD_DIR, "reports")
     os.makedirs(folder, exist_ok=True)
     name = f"{report_id}.jpg"
-    img.save(os.path.join(folder, name), "JPEG", quality=85)
+    # Written completely (and flushed to disk) under a temporary name first: a crash never leaves half a photo.
+    partial = os.path.join(folder, f".{name}.{uuid.uuid4().hex}.part")
+    try:
+        with open(partial, "wb") as f:
+            img.save(f, "JPEG", quality=85)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(partial, os.path.join(folder, name))
+    except OSError as exc:
+        if os.path.exists(partial):
+            os.remove(partial)
+        log.error("Could not store a photo in %s: %s", folder, exc)
+        raise db.DBError("The photo could not be stored. Please try again in a moment.", 503, code="storage_failed")
     return f"/uploads/reports/{name}"
 
 
@@ -251,7 +275,7 @@ def _flag(value) -> bool:
 
 @guarded
 async def reports(request: Request):
-    viewer = current_user(request)
+    viewer = await current_user(request)
 
     if request.method == "GET":
         q = request.query_params
@@ -260,7 +284,7 @@ async def reports(request: Request):
         filters["has_location"] = _flag(q.get("has_location"))
         filters["mine"] = _flag(q.get("mine"))
         filters["voter"] = voter_key(request, viewer)
-        items, total = db.list_reports(viewer, filters)
+        items, total = await run_in_threadpool(db.list_reports, viewer, filters)
         return ok({"items": [with_urls(request, r) for r in items], "total": total})
 
     # POST: multipart form with a "data" JSON field and an optional "image" file.
@@ -303,11 +327,11 @@ async def reports(request: Request):
 
     # Ownership first, before anything is written: an existing id that belongs to someone else is refused
     # (otherwise their stored photo could be overwritten), and a retry of one's own save returns the saved report.
-    exists, owner = db.report_owner(rid)
+    exists, owner = await run_in_threadpool(db.report_owner, rid)
     if exists:
         if owner != uid:
             return fail("A report with this id already exists.", 409, "id_taken")
-        return ok(with_urls(request, db.get_report(rid, viewer)), 201)
+        return ok(with_urls(request, await run_in_threadpool(db.get_report, rid, viewer)), 201)
 
     raw = b""
     upload = form.get("image")
@@ -316,11 +340,11 @@ async def reports(request: Request):
     if raw and not db._text(data.get("image_hash")):
         data["image_hash"] = hashlib.sha256(raw).hexdigest()
     if uid:
-        dup = db.find_duplicate_report(uid, db._text(data.get("image_hash")))
+        dup = await run_in_threadpool(db.find_duplicate_report, uid, db._text(data.get("image_hash")))
         if dup:
             return fail("You have already saved a report for this photo.", 409, "duplicate_report",
                         {"existing_report_id": dup})
-    image_path = _store_image(raw, rid) if raw else None
+    image_path = await run_in_threadpool(_store_image, raw, rid) if raw else None
 
     # Road + address are resolved on the server (OSM road-segment match, then address lookup, then the
     # name the app sent). Done before the database write so slow lookups never hold the database lock.
@@ -332,47 +356,48 @@ async def reports(request: Request):
         resolved = await run_in_threadpool(osm_match.resolve_location, lat, lng, hints)
 
     try:
-        rid = db.save_report(data, viewer, image_path, scored, resolved)
+        rid = await run_in_threadpool(db.save_report, data, viewer, image_path, scored, resolved)
     except Exception:
         _remove_upload(image_path)      # the database write failed: do not leave an orphaned photo behind
         raise
-    return ok(with_urls(request, db.get_report(rid, viewer)), 201)
+    return ok(with_urls(request, await run_in_threadpool(db.get_report, rid, viewer)), 201)
 
 
 @guarded
 async def report_detail(request: Request):
-    viewer = current_user(request)
+    viewer = await current_user(request)
     rid = request.path_params["report_id"]
     if request.method == "DELETE":
-        _remove_upload(db.delete_report(rid, viewer))
+        _remove_upload(await run_in_threadpool(db.delete_report, rid, viewer))
         return ok({"ok": True})
     if request.method == "PATCH":
-        return ok(with_urls(request, db.update_report(rid, viewer, await body_json(request))))
-    return ok(with_urls(request, db.get_report(rid, viewer, voter_key(request, viewer))))
+        changes = await body_json(request)
+        return ok(with_urls(request, await run_in_threadpool(db.update_report, rid, viewer, changes)))
+    return ok(with_urls(request, await run_in_threadpool(db.get_report, rid, viewer, voter_key(request, viewer))))
 
 
 @guarded
 async def report_vote(request: Request):
-    viewer = current_user(request)
+    viewer = await current_user(request)
     body = await body_json(request)
-    votes = db.vote_report(request.path_params["report_id"], viewer, voter_key(request, viewer), body.get("value"))
+    votes = await run_in_threadpool(db.vote_report, request.path_params["report_id"], viewer,
+                                    voter_key(request, viewer), body.get("value"))
     return ok(votes)
 
 
 @guarded
 async def deterioration_view(request: Request):
     """Every road segment with its report history, trend and forecast (see deterioration.py)."""
-    viewer = current_user(request)
-    return ok({"segments": deterioration.segments(viewer, lambda p: absolute(request, p)),
+    viewer = await current_user(request)
+    return ok({"segments": await run_in_threadpool(deterioration.segments, viewer, lambda p: absolute(request, p)),
                "repair_line": deterioration.REPAIR_LINE})
 
 
 @guarded
 async def detections(request: Request):
     q = request.query_params
-    return ok(db.list_detections(current_user(request),
-                                 {"damage_type": q.get("damage_type"), "severity": q.get("severity"),
-                                  "limit": q.get("limit")}))
+    filters = {"damage_type": q.get("damage_type"), "severity": q.get("severity"), "limit": q.get("limit")}
+    return ok(await run_in_threadpool(db.list_detections, await current_user(request), filters))
 
 
 # ── road patches ───────────────────────────────────────────────────────────
@@ -380,17 +405,17 @@ async def detections(request: Request):
 @guarded
 async def areas(request: Request):
     q = request.query_params
-    items = db.list_areas(_flag(q.get("with_reports")), int(q.get("limit") or 200))
-    viewer = current_user(request)
+    items = await run_in_threadpool(db.list_areas, _flag(q.get("with_reports")), int(q.get("limit") or 200))
+    viewer = await current_user(request)
     if not viewer or viewer.get("role") != "admin":
         for a in items:
             a.pop("renamed_by", None)          # internal user id: admins only
     return ok(items)
 
 
-def require_admin(request: Request) -> dict:
+async def require_admin(request: Request) -> dict:
     """Server-side admin check (hiding a button in React is not security)."""
-    viewer = current_user(request)
+    viewer = await current_user(request)
     if not viewer:
         raise db.DBError("Sign in first.", 401)
     if viewer.get("role") != "admin":
@@ -403,18 +428,19 @@ async def area_detail(request: Request):
     aid = request.path_params["area_id"]
     if request.method == "PATCH":
         # Admin rename: {"road_name": "..."} (locks the name), optional "city", or {"name_locked": false} to unlock.
-        viewer = require_admin(request)
+        viewer = await require_admin(request)
         body = await body_json(request)
         locked = body.get("name_locked")
-        return ok(db.rename_area(aid, viewer, road_name=body.get("road_name"), city=body.get("city"),
-                                 locked=None if locked is None else bool(locked)))
-    return ok({**db.get_area(aid), "history": db.area_history(aid)})
+        return ok(await run_in_threadpool(db.rename_area, aid, viewer, body.get("road_name"), body.get("city"),
+                                          None if locked is None else bool(locked)))
+    return ok({**await run_in_threadpool(db.get_area, aid),
+               "history": await run_in_threadpool(db.area_history, aid)})
 
 
 @guarded
 async def area_rematch(request: Request):
     """Admin: run the OpenStreetMap road match again for a patch (a locked name is kept)."""
-    viewer = require_admin(request)
+    viewer = await require_admin(request)
     return ok(await run_in_threadpool(db.rematch_area, request.path_params["area_id"], viewer))
 
 
@@ -422,15 +448,15 @@ async def area_rematch(request: Request):
 
 @guarded
 async def notifications(request: Request):
-    return ok(db.list_notifications(current_user(request)))
+    return ok(await run_in_threadpool(db.list_notifications, await current_user(request)))
 
 
 @guarded
 async def users(request: Request):
-    viewer = current_user(request)
+    viewer = await current_user(request)
     if not viewer or viewer.get("role") != "admin":
         return fail("Admins only.", 403)
-    return ok(db.list_users())
+    return ok(await run_in_threadpool(db.list_users))
 
 
 async def serve_upload(scope, receive, send):
@@ -481,6 +507,19 @@ routes = [
     Route("/users", users, methods=["GET"]),
 ]
 
-db.init_db()
+
+def check_settings() -> None:
+    """Production must not start with settings that would lose photos or sign everyone out later."""
+    if not pg.is_production():
+        return
+    missing = [name for name, why in (("ROADWATCH_SECRET", "signs sessions, codes and photo links"),
+                                      ("ROADWATCH_UPLOADS", "persistent folder for photos"))
+               if not (os.getenv(name) or "").strip()]
+    if missing:
+        raise pg.ConfigError(f"ROADWATCH_ENV=production also needs: {', '.join(missing)}. See backend/.env.example.")
+
+
+check_settings()
+db.check_ready()          # schema only checked here; it is changed only by: python db.py migrate
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 api_app = Starlette(routes=routes)
