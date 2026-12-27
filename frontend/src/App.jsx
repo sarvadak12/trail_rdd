@@ -11,7 +11,6 @@ import ScrollToTop from './components/ScrollToTop';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import Home from '@/pages/Home';
 import Upload from '@/pages/Upload';
-import LiveCamera from '@/pages/LiveCamera';
 import AnalysisResult from "@/pages/AnalysisResult";
 import RoadMap from '@/pages/RoadMap';
 import DeteriorationTracking from '@/pages/DeteriorationTracking';
@@ -69,7 +68,6 @@ const AuthenticatedApp = () => {
     <Routes location={location}>
       <Route path="/" element={<Home />} />
       <Route path="/upload" element={<Upload key={location.key} />} />
-      <Route path="/camera" element={<LiveCamera />} />
       <Route path="/upload/result" element={<AnalysisResult />} />
       <Route path="/map" element={<RoadMap />} />
       <Route path="/public/road-history" element={<SegmentDeterioration label="Road history" />} />

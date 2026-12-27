@@ -42,7 +42,6 @@ function Toggle({ on, onChange, disabled, children, title }) {
  */
 export default function AnnotatedImage({
   src, width, height, detections = [], segments = [], children = null,
-  maskHint = true,  // false where missing masks do not mean that no segmentation model is configured
   showTable = true, // the result page shows the table separately, below the image
   activeType: controlledType, onActiveType,
 }) {
@@ -164,7 +163,7 @@ export default function AnnotatedImage({
           {detections.length
             ? `${detections.length} ${detections.length === 1 ? "defect" : "defects"} found`
             : "No damage detected"}
-          {maskHint && !hasMasks && detections.length ? " · segmentation masks appear once a segmentation model is added" : ""}
+          {!hasMasks && detections.length ? " · segmentation masks appear once a segmentation model is added" : ""}
         </span>
       </div>
 

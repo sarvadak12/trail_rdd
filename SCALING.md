@@ -29,9 +29,8 @@ So the design question is: how do we keep photo analysis from slowing everything
 6. **Smaller uploads.** The browser shrinks photos to at most 2560 px before analysis (a 6 MB phone
    photo becomes about 1 MB). Uploads are faster on mobile data and the server decodes them faster.
    The original photo is still stored with the saved report.
-7. **Live camera waits its turn.** Each phone has one frame on its way at most, photos are analysed before live frames, and
-   `ROADWATCH_LIVE_MAX_FPS` / `ROADWATCH_LIVE_MAX_SESSIONS` limit the load. On 2 CPU cores expect about 6 frames per
-   second in total, shared by everyone; use a GPU for more than one or two people at once.
+7. **Live camera backs off.** When the server answers 503 or 429, live scan pauses for 10 s and tells
+   the user, instead of sending more frames.
 8. **Limits.** Uploads over `ROADWATCH_MAX_UPLOAD_MB` (15 MB) are refused before any work is done.
 9. **Caddy in front** (hosting setup) compresses JSON responses and handles HTTPS, so the Python
    processes only do application work.

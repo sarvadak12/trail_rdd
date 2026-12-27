@@ -6,7 +6,6 @@ import { normalizeDamageKey } from "@/lib/roadwatch";
  * (default http://localhost:8000):
  *
  *   POST /predict            YOLO analysis + quality score
- *   WS   /ws/detect          live camera boxes (lib/liveSocket.js)
  *   /api/auth/...            register, login, current user
  *   /api/reports             saved reports (PostgreSQL, through the backend)
  *   /api/detections          detected defects
@@ -443,7 +442,7 @@ async function prepareImageForStorage(file) {
  *
  * Only real values are written. No location means NULL coordinates (never 0,0).
  */
-export async function saveAnalysisReport({ reportId, file, analysis, location = null, placeName = "", details = null, isPublic = false, captureTime = null }) {
+export async function saveAnalysisReport({ reportId, file, analysis, location = null, placeName = "", details = null, isPublic = false }) {
   if (!reportId) throw new ApiError("Missing report id.", { kind: "input" });
   if (!(file instanceof Blob)) throw new ApiError("The analysed image is no longer available. Analyze it again to save.", { kind: "input" });
   if (!analysis) throw new ApiError("There is no analysis result to save.", { kind: "input" });
@@ -471,7 +470,6 @@ export async function saveAnalysisReport({ reportId, file, analysis, location = 
     full_address: clean(details?.fullAddress),
     is_public: Boolean(isPublic),
     description: analysis.summary ?? null,
-    capture_time: captureTime ? new Date(captureTime).toISOString() : undefined, // when it was taken, if not now
     image_hash: await hashFile(file),
     // The backend re-scores these with scoring.py, so the saved score always follows one formula.
     detections: (analysis.detections || []).map((d) => ({
