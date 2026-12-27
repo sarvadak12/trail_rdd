@@ -8,9 +8,19 @@
     <title>RoadWatch — Smarter Roads. Safer Journeys. Better Cities.</title>
     <meta name="description" content="RoadWatch helps you find potholes, cracks, and other road damage from a simple image, and keeps reports, locations, and changing road conditions together." />
     <meta name="theme-color" content="#264a38" />
+
+    <!-- Link preview (WhatsApp, LinkedIn, Facebook, X). %SITE_URL% is filled in at build time by vite.config.js. -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="RoadWatch" />
+    <meta property="og:url" content="%SITE_URL%/" />
     <meta property="og:title" content="RoadWatch — Smarter Roads. Safer Journeys. Better Cities." />
     <meta property="og:description" content="Find potholes, cracks, and other road damage from a simple image." />
-    <meta property="og:type" content="website" />
+    <meta property="og:image" content="%SITE_URL%/og-image.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="RoadWatch: Smarter Roads. Safer Journeys. Better Cities." />
+    <meta name="twitter:card" content="summary_large_image" />
   </head>
   <body>
     <div id="root"></div>
